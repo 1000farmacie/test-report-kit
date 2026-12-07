@@ -5,6 +5,16 @@ require "fileutils"
 
 module TestReportKit
   class ParallelMerger
+    # test-prof prints durations as "MM:SS.mmm" (minutes are not capped at 59);
+    # FactoryProf fixtures and this merger's own output also use "12.5s".
+    DURATION_CLOCK_RE   = /\A\d+(?::\d+)*(?:\.\d+)?\z/
+    DURATION_SECONDS_RE = /\A(\d+(?:\.\d+)?)\s*s?\z/
+
+    # The parts an RSpecDissect suite row splits its total time into.
+    DISSECT_PARTS = %w[before let example].freeze
+
+    private_constant :DURATION_CLOCK_RE, :DURATION_SECONDS_RE, :DISSECT_PARTS
+
     def initialize(artifact_dirs:, config: TestReportKit.configuration)
       @dirs = artifact_dirs
       @config = config
@@ -48,7 +58,9 @@ module TestReportKit
 
       merged = {}
       files.each_with_index do |f, i|
-        data = JSON.parse(File.read(f))
+        data = read_json(f)
+        next unless data
+
         data.each do |command, result|
           key = "#{command}-node#{i}"
           merged[key] = result
@@ -71,16 +83,18 @@ module TestReportKit
       all_examples = []
       total_duration = total_examples = total_failures = total_pending = 0
 
-      files.each_with_index do |f, i|
-        data = JSON.parse(File.read(f))
+      files.each do |f|
+        data = read_json(f)
+        next unless data
+
         node = node_name(File.dirname(f).sub(/\/tmp\/test_report$/, ""))
 
-        (data["examples"] || []).each do |e|
+        hashes(data["examples"]).each do |e|
           e["_node"] = node
           all_examples << e
         end
 
-        s = data["summary"] || {}
+        s = data["summary"].is_a?(Hash) ? data["summary"] : {}
         total_duration += s["duration"].to_f
         total_examples += s["example_count"].to_i
         total_failures += s["failure_count"].to_i
@@ -103,19 +117,19 @@ module TestReportKit
     # ── FactoryProf ──
 
     def merge_factory_prof
-      files = collect("factory_prof.json") + collect("test-prof.result.json", subdirs: ["tmp/test_prof"])
-      return if files.empty?
+      payloads = factory_prof_files.filter_map { |f| read_json(f) }
+      return if payloads.empty?
 
       total_count = total_top_level = 0
       total_time = 0.0
       stats_by_name = Hash.new { |h, k| h[k] = { total_count: 0, top_level_count: 0, total_time: 0.0, top_level_time: 0.0 } }
 
-      files.each do |f|
-        data = JSON.parse(File.read(f))
+      payloads.each do |data|
         total_count += data["total_count"].to_i
         total_top_level += data["total_top_level_count"].to_i
+        total_time += parse_duration(data["total_time"]) || 0.0
 
-        (data["stats"] || []).each do |s|
+        hashes(data["stats"]).each do |s|
           entry = stats_by_name[s["name"]]
           entry[:total_count] += s["total_count"].to_i
           entry[:top_level_count] += s["top_level_count"].to_i
@@ -124,67 +138,122 @@ module TestReportKit
         end
       end
 
+      # Most-created first, the order test-prof writes each node's own file in and
+      # the order the "Factory Usage Ranking" table shows as-is.
+      stats = stats_by_name.map { |name, s| { "name" => name }.merge(s.transform_keys(&:to_s)) }
+      stats = stats.sort_by.with_index { |s, index| [-s["total_count"], index] }
+
       merged = {
         "total_count" => total_count,
         "total_top_level_count" => total_top_level,
+        # Seconds with an "s" suffix: the form MetricsCalculator#parse_factory_time
+        # reads, whichever form the nodes used.
         "total_time" => "#{total_time.round(2)}s",
-        "total_uniq_factories" => stats_by_name.size,
-        "stats" => stats_by_name.map { |name, s| { "name" => name }.merge(s.transform_keys(&:to_s)) }
+        "total_uniq_factories" => stats.size,
+        "stats" => stats
       }
       write_merged("factory_prof.json", merged)
+    end
+
+    # One file per node. Runner copies tmp/test_prof/test-prof.result.json to
+    # factory_prof.json, so a node that uploaded both directories carries the same
+    # numbers twice; the raw file is only a fallback.
+    def factory_prof_files
+      candidates = [
+        "factory_prof.json",
+        File.join("tmp/test_report", "factory_prof.json"),
+        File.join("tmp/test_prof", "test-prof.result.json")
+      ]
+      @dirs.filter_map do |dir|
+        candidates.map { |relative| File.join(dir, relative) }.find { |p| File.exist?(p) }
+      end
     end
 
     # ── EventProf ──
 
     def merge_event_prof
-      files = collect("event_prof.json")
-      return if files.empty?
+      payloads = collect("event_prof.json").filter_map { |f| read_json(f) }
+      return if payloads.empty?
 
-      total_events = 0
-      event_name = nil
       suites_by_loc = {}
-
-      files.each do |f|
-        data = JSON.parse(File.read(f))
-        event_name ||= data["event"]
-        total_events += data["total_events"].to_i
-
-        (data["suites"] || []).each do |s|
+      payloads.each do |data|
+        hashes(data["suites"]).each do |s|
           loc = s["location"]
-          if suites_by_loc[loc]
-            suites_by_loc[loc]["event_count"] = suites_by_loc[loc]["event_count"].to_i + s["event_count"].to_i
-            suites_by_loc[loc]["example_count"] = suites_by_loc[loc]["example_count"].to_i + s["example_count"].to_i
-          else
-            suites_by_loc[loc] = s.dup
-          end
+          suites_by_loc[loc] = suites_by_loc[loc] ? combine_event_suites(suites_by_loc[loc], s) : s.dup
         end
       end
 
+      total_time = sum_durations(payloads.map { |data| data["total_time"] })
+      total_run_time = sum_durations(payloads.map { |data| data["total_run_time"] })
+
       merged = {
-        "event" => event_name,
-        "total_events" => total_events,
-        "suites" => suites_by_loc.values
+        "event" => payloads.filter_map { |data| data["event"] }.first,
+        "total_time" => format_clock(total_time),
+        "total_run_time" => format_clock(total_run_time),
+        "total_percentage" => percentage(total_time, total_run_time, 2),
+        "total_events" => payloads.sum { |data| data["total_events"].to_i },
+        # Each node lists its own slowest suites; rank the union the same way.
+        "suites" => suites_by_loc.values.sort_by.with_index { |s, index| [-(parse_duration(s["time"]) || 0.0), index] }
       }
       write_merged("event_prof.json", merged)
+    end
+
+    # The same suite on two nodes (a spec file split across shards): counts and
+    # times add up, and the share of run time is recomputed from the sums.
+    def combine_event_suites(first, second)
+      merged = first.dup
+      merged["event_count"] = first["event_count"].to_i + second["event_count"].to_i
+      merged["example_count"] = first["example_count"].to_i + second["example_count"].to_i
+
+      time = sum_durations([first["time"], second["time"]])
+      run_time = sum_durations([first["run_time"], second["run_time"]])
+      merged["time"] = format_clock(time) if time
+      merged["run_time"] = format_clock(run_time) if run_time
+
+      pct = percentage(time, run_time, 2)
+      merged["percentage"] = pct if pct
+      merged
     end
 
     # ── RSpecDissect ──
 
     def merge_rspec_dissect
-      files = collect("rspec_dissect.json")
-      return if files.empty?
+      payloads = collect("rspec_dissect.json").filter_map { |f| read_json(f) }
+      return if payloads.empty?
 
       suites_by_loc = {}
-      files.each do |f|
-        data = JSON.parse(File.read(f))
-        (data["suites"] || []).each do |s|
+      payloads.each do |data|
+        hashes(data["suites"]).each do |s|
           loc = s["location"]
-          suites_by_loc[loc] ||= s.dup
+          suites_by_loc[loc] = suites_by_loc[loc] ? combine_dissect_suites(suites_by_loc[loc], s) : s.dup
         end
       end
 
-      merged = { "suites" => suites_by_loc.values }
+      merged = {
+        "total_time" => format_clock(sum_durations(payloads.map { |data| data["total_time"] })),
+        "suites" => suites_by_loc.values
+      }
       write_merged("rspec_dissect.json", merged)
+    end
+
+    # The same suite on two nodes: times and example counts add up, and each
+    # part's share is recomputed against the summed total.
+    def combine_dissect_suites(first, second)
+      merged = first.dup
+      merged["example_count"] = first["example_count"].to_i + second["example_count"].to_i
+
+      total = sum_durations([first["total_time"], second["total_time"]])
+      merged["total_time"] = format_clock(total) if total
+
+      DISSECT_PARTS.each do |part|
+        time = sum_durations([first["#{part}_time"], second["#{part}_time"]])
+        next unless time
+
+        merged["#{part}_time"] = format_clock(time)
+        pct = percentage(time, total, 1)
+        merged["#{part}_pct"] = pct if pct
+      end
+      merged
     end
 
     # ── Resource Usage ──
@@ -197,7 +266,9 @@ module TestReportKit
       total_cpu_user = total_cpu_sys = 0.0
 
       files.each do |f|
-        data = JSON.parse(File.read(f))
+        data = read_json(f)
+        next unless data
+
         max_mem = [max_mem, data["peak_memory_mb"].to_i].max
         total_cpu_user += data["cpu_user_seconds"].to_f
         total_cpu_sys += data["cpu_system_seconds"].to_f
@@ -217,8 +288,10 @@ module TestReportKit
       rspec_path = File.join(@config.output_dir, "rspec_results.json")
       return unless File.exist?(rspec_path)
 
-      data = JSON.parse(File.read(rspec_path))
-      examples = data["examples"] || []
+      data = read_json(rspec_path)
+      return unless data
+
+      examples = hashes(data["examples"])
       nodes = examples.group_by { |e| e["_node"] || "unknown" }
 
       node_stats = nodes.map do |node, exs|
@@ -277,6 +350,63 @@ module TestReportKit
 
     def write_merged(filename, data)
       File.write(File.join(@config.output_dir, filename), JSON.pretty_generate(data))
+    end
+
+    # Always UTF-8, never the locale's encoding (US-ASCII when no UTF-8 locale is
+    # set), with invalid bytes replaced. A file that cannot be read or is not a
+    # JSON object costs that node's contribution, never the whole merge.
+    def read_json(path)
+      data = JSON.parse(File.read(path, encoding: "BOM|UTF-8").scrub)
+      return data if data.is_a?(Hash)
+
+      warn "TestReportKit: Skipping #{path}: expected a JSON object"
+      nil
+    rescue JSON::ParserError, SystemCallError => e
+      warn "TestReportKit: Skipping #{path}: #{e.message}"
+      nil
+    end
+
+    def hashes(value)
+      value.is_a?(Array) ? value.grep(Hash) : []
+    end
+
+    # ── Durations ──
+
+    # Seconds as a Float, or nil when the value is not a duration.
+    def parse_duration(value)
+      return value.to_f if value.is_a?(Numeric)
+      return nil unless value.is_a?(String)
+
+      text = value.strip
+      if text.include?(":")
+        return nil unless text.match?(DURATION_CLOCK_RE)
+
+        text.split(":").inject(0.0) { |seconds, part| seconds * 60 + part.to_f }
+      elsif (match = text.match(DURATION_SECONDS_RE))
+        match[1].to_f
+      end
+    end
+
+    # nil when no value is a duration, so an absent total stays absent instead of
+    # turning into a made-up zero.
+    def sum_durations(values)
+      seconds = values.filter_map { |value| parse_duration(value) }
+      seconds.sum unless seconds.empty?
+    end
+
+    # Rounds to whole milliseconds first so 59.9996s prints as "01:00.000", not
+    # "00:60.000".
+    def format_clock(seconds)
+      return nil unless seconds
+
+      millis = (seconds * 1000).round
+      format("%02d:%02d.%03d", millis / 60_000, (millis % 60_000) / 1000, millis % 1000)
+    end
+
+    def percentage(part, whole, digits)
+      return nil unless part && whole && whole.positive?
+
+      (part / whole * 100).round(digits)
     end
   end
 end

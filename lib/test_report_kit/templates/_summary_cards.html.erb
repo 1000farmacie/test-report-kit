@@ -1,5 +1,6 @@
 <div class="cards">
-  <%# Diff Coverage card. diff_gate is :pass, :fail or nil (no verdict: no diff, or no executable line changed). %>
+  <%# Diff Coverage card. diff_gate is :pass, :fail or nil (no verdict: no diff, or no executable line changed).
+      diff_unavailable_reason is set when the diff could not be computed: no verdict either, so the card stays neutral. %>
   <div class="card"<% if diff_gate == :fail %> style="border-color: rgba(239, 68, 68, 0.3);"<% end %>>
     <div class="card-glow" style="background: <%= h(diff_gate_color) %>;"></div>
     <div class="card-label">Diff Coverage</div>
@@ -12,6 +13,9 @@
     <% else -%>
     <div class="card-sub">no executable lines changed</div>
     <% end -%>
+    <% elsif diff_unavailable_reason -%>
+    <div class="card-value" style="color: var(--text-muted);">N/A</div>
+    <div class="card-sub" style="overflow-wrap: anywhere;">not computed &mdash; <%= h(diff_unavailable_reason) %></div>
     <% else -%>
     <div class="card-value" style="color: var(--text-muted);">N/A</div>
     <div class="card-sub">no diff available</div>

@@ -20,14 +20,23 @@ module TestReportKit
     MAX_FAILURES_IN_MARKDOWN = 10
     FAILURE_MESSAGE_BYTES = 500
 
+    # Cap for the reason diff coverage is missing. It quotes git's stderr, and the
+    # line it is printed on has to stay short enough to never be what truncation
+    # cuts.
+    DIFF_REASON_BYTES = 300
+
     # A fenced code block opens (and closes) on a line of three or more
     # backticks indented by at most three spaces.
     FENCE_RE = /\A {0,3}(`{3,})([^`\n]*)$/
 
-    def initialize(metrics:, diff_coverage:, config: TestReportKit.configuration)
-      @metrics       = metrics
-      @diff_coverage = diff_coverage
-      @config        = config
+    # diff_unavailable_reason: why there is no diff coverage result (nil when there
+    # is nothing to explain). Untrusted text: it can quote a branch name and git's
+    # stderr.
+    def initialize(metrics:, diff_coverage:, config: TestReportKit.configuration, diff_unavailable_reason: nil)
+      @metrics                 = metrics
+      @diff_coverage           = diff_coverage
+      @config                  = config
+      @diff_unavailable_reason = diff_unavailable_reason
     end
 
     def export
@@ -167,7 +176,43 @@ module TestReportKit
         lines << "| Duration | #{rspec[:duration_formatted]} |"
       end
       lines << "| Factory Creates | #{factory[:total_count]} |" if factory
+      notice = diff_unavailable_notice
+      lines.push("", notice) if notice
       lines.join("\n")
+    end
+
+    # One line saying that diff coverage is missing and why; nil when there is a
+    # result or no reason. Without it a report with no "This PR" section looks
+    # the same whether the branch changed nothing or the diff failed.
+    #
+    # It sits in the first section because truncation keeps the head of the
+    # report. The reason goes in a code span: nothing in one is markup, so git's
+    # stderr cannot add HTML, links, @mentions or #123 references to a PR
+    # comment.
+    def diff_unavailable_notice
+      return nil if @diff_coverage
+
+      reason = one_line(@diff_unavailable_reason)
+      return nil if reason.empty?
+
+      "**Diff coverage: not computed** — #{code_span(shorten(reason, DIFF_REASON_BYTES))}"
+    end
+
+    # `text` on a single line: every run of whitespace and control characters,
+    # line breaks included, becomes one space. A line break would end the
+    # paragraph and let the rest start a block of its own.
+    def one_line(text)
+      utf8(text).gsub(/[[:space:][:cntrl:]]+/, " ").strip
+    end
+
+    # `text` as an inline code span. CommonMark: a span opened by a run of N
+    # backticks ends at the next run of exactly N, so the delimiter is one longer
+    # than any run inside. A space on each side (stripped by the renderer) keeps
+    # a leading or trailing backtick from joining the delimiter.
+    def code_span(text)
+      delimiter = "`" * (text.scan(/`+/).map(&:length).max.to_i + 1)
+      padding = text.start_with?("`") || text.end_with?("`") ? " " : ""
+      "#{delimiter}#{padding}#{text}#{padding}#{delimiter}"
     end
 
     # Lists individual failing tests with file:line, description, and exception

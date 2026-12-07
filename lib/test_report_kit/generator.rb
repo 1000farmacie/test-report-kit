@@ -14,12 +14,17 @@ module TestReportKit
 
     TEMPLATE_DIR = File.expand_path("templates", __dir__)
 
-    def initialize(metrics:, diff_coverage:, data_loader:, config: TestReportKit.configuration, markdown_content: nil)
-      @metrics          = metrics
-      @diff_coverage    = diff_coverage
-      @data_loader      = data_loader
-      @config           = config
-      @markdown_content = markdown_content
+    # diff_unavailable_reason: why there is no diff coverage result (nil when there
+    # is nothing to explain). Untrusted text: it can quote a branch name and git's
+    # stderr.
+    def initialize(metrics:, diff_coverage:, data_loader:, config: TestReportKit.configuration, markdown_content: nil,
+                   diff_unavailable_reason: nil)
+      @metrics                 = metrics
+      @diff_coverage           = diff_coverage
+      @data_loader             = data_loader
+      @config                  = config
+      @markdown_content        = markdown_content
+      @diff_unavailable_reason = diff_unavailable_reason
     end
 
     def generate
@@ -148,6 +153,16 @@ module TestReportKit
       when true then :pass
       when false then :fail
       end
+    end
+
+    # Why diff coverage is missing; nil when there is a result or no reason was
+    # given. "Not computed" is not a verdict either: it keeps the neutral colour
+    # of diff_gate_color. Not escaped -- templates wrap it in h().
+    def diff_unavailable_reason
+      return nil if @diff_coverage
+
+      reason = utf8(@diff_unavailable_reason).strip
+      reason.empty? ? nil : reason
     end
 
     def diff_gate_color
@@ -346,9 +361,13 @@ module TestReportKit
       end
     end
 
+    # "—" for nil and for NaN or infinity, which #floor and #round refuse
+    # (FloatDomainError).
     def format_duration_val(seconds)
       return "—" unless seconds
       s = seconds.to_f
+      return "—" unless s.finite?
+
       if s >= 60
         "#{(s / 60).floor}m #{(s % 60).round(0)}s"
       elsif s >= 1
@@ -356,6 +375,21 @@ module TestReportKit
       else
         "#{(s * 1000).round(0)}ms"
       end
+    end
+
+    # `part` as a whole percentage of `whole`, 0..100, for the width of a bar.
+    # 0 when there is nothing to take a share of: 0.0 / 0.0 is NaN, NaN#round
+    # raises FloatDomainError, and one such bar would cost the whole dashboard.
+    def bar_pct(part, whole)
+      ratio = Float(part, exception: false).to_f / Float(whole, exception: false).to_f
+      ratio.finite? ? (ratio * 100).round.clamp(0, 100) : 0
+    end
+
+    # A FactoryProf time for display. Numbers are seconds (the per-factory times,
+    # and the total as test-prof 1.7 writes it); strings are already formatted by
+    # whoever wrote them ("00:45.230", "45.23s"). Not escaped.
+    def format_factory_time(value)
+      value.is_a?(Numeric) ? "#{value.round(1)}s" : utf8(value)
     end
 
     def format_number(n)

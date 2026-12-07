@@ -411,6 +411,127 @@ RSpec.describe TestReportKit::MarkdownExporter do
     end
   end
 
+  describe "why diff coverage is missing" do
+    let(:reason) { 'base branch "main" was not found locally or as origin/main (shallow or single-branch clone?)' }
+    let(:metrics) { super().merge(pr_metrics: nil) }
+    let(:marker) { "**Diff coverage: not computed**" }
+
+    def build_report(diff: nil, report_metrics: metrics, **options)
+      described_class.new(metrics: report_metrics, diff_coverage: diff, config: config, **options).build
+    end
+
+    # The line of the report that carries the notice, without its line ending.
+    def notice_line(markdown)
+      markdown.lines(chomp: true).find { |line| line.include?(marker) }
+    end
+
+    it "says so, with the reason, right under the Overall table", :aggregate_failures do
+      md = build_report(diff_unavailable_reason: reason)
+      overall = md.split("\n\n---\n\n")[1]
+
+      expect(overall).to start_with("## Overall")
+      expect(overall).to end_with("| Factory Creates | 500 |\n\n#{marker} — `#{reason}`")
+      expect(md.scan(marker).size).to eq(1)
+    end
+
+    it "cannot be read as a verdict", :aggregate_failures do
+      md = build_report(diff_unavailable_reason: reason)
+
+      expect(md).not_to match(/PASS|FAIL/)
+      expect(md).not_to include("## This PR")
+      expect(md).not_to include("## Action Items")
+    end
+
+    it "renders exactly as before without a reason", :aggregate_failures do
+      allow(Time).to receive(:now).and_return(Time.at(1_780_000_000))
+
+      [nil, diff_coverage].each do |diff|
+        baseline = build_report(diff: diff)
+
+        expect(baseline).not_to include("not computed")
+        expect(build_report(diff: diff, diff_unavailable_reason: nil)).to eq(baseline)
+        expect(build_report(diff: diff, diff_unavailable_reason: "")).to eq(baseline)
+        expect(build_report(diff: diff, diff_unavailable_reason: " \n\t")).to eq(baseline)
+      end
+    end
+
+    it "ignores the reason when there is a diff coverage result" do
+      allow(Time).to receive(:now).and_return(Time.at(1_780_000_000))
+
+      expect(build_report(diff: diff_coverage, diff_unavailable_reason: reason)).to eq(build_report(diff: diff_coverage))
+    end
+
+    # The reason carries a configured branch name and a line of git's stderr.
+    # Inside a code span nothing in it is markup: no HTML, no links, no
+    # @mentions or #123 references for GitHub to act on.
+    context "with a hostile reason" do
+      # CommonMark: a code span opened by a run of N backticks is closed by the
+      # next run of exactly N. Returns [content, rest] for the span that opens
+      # at the start of `text`.
+      def read_code_span(text)
+        opener = text[/\A`+/]
+        closer = text.match(/(?<!`)#{opener}(?!`)/, opener.length)
+        [text[opener.length...closer.begin(0)], closer.post_match]
+      end
+
+      {
+        "backticks" => "bad ref `main` and ``more`` and ```ruby",
+        "a leading and a trailing backtick" => "`main`",
+        "only backticks" => "```",
+        "pipes" => "a | b || c |",
+        "HTML" => %(<details><summary>x</summary><img src=x onerror="alert(1)"></details><!-- ),
+        "markdown" => "# heading **bold** [link](https://example.com) ![img](x) @octocat #123 ~~x~~",
+        "a closing script tag" => "</script><script>alert(1)</script>"
+      }.each do |label, hostile|
+        it "keeps #{label} inside the code span", :aggregate_failures do
+          line = notice_line(build_report(diff_unavailable_reason: hostile))
+          content, rest = read_code_span(line.delete_prefix("#{marker} — "))
+
+          expect(line).to start_with("#{marker} — `")
+          expect(content.strip).to eq(hostile.strip)
+          expect(rest).to eq("")
+        end
+      end
+
+      it "folds line breaks and control characters into one line", :aggregate_failures do
+        hostile = "fatal: bad revision\r\n\n## Overall\n| Line Coverage | 100% |\n```\n\e[31mred\e[0m\u2028next\u0000end"
+        md = build_report(diff_unavailable_reason: hostile)
+
+        expect(notice_line(md)).to eq("#{marker} — ````fatal: bad revision ## Overall | Line Coverage | 100% | ``` [31mred [0m next end````")
+        expect(md.scan(/^## Overall$/).size).to eq(1)
+        expect(md.scan(/^\| Line Coverage/).size).to eq(1)
+        expect(md.lines.grep(/\A {0,3}```/)).to be_empty
+      end
+
+      it "reads a reason that is not valid UTF-8" do
+        md = build_report(diff_unavailable_reason: "fatal: caf\xE9 perch\xC3\xA9".b)
+
+        expect(notice_line(md)).to eq("#{marker} — `fatal: caf\uFFFD perché`")
+      end
+
+      it "cuts a very long reason without leaving the code span open", :aggregate_failures do
+        limit = described_class::DIFF_REASON_BYTES
+        line = notice_line(build_report(diff_unavailable_reason: "è`" * 50_000))
+
+        expect(line).to be_valid_encoding
+        expect(line).to start_with("#{marker} — ``è`è`")
+        expect(line).to end_with("…``")
+        expect(line.bytesize).to be <= limit + 60
+      end
+    end
+
+    it "survives truncation", :aggregate_failures do
+      failures = Array.new(described_class::MAX_FAILURES_IN_MARKDOWN) do |n|
+        { description: "perché così #{n} " * 1_000, file: "./spec/models/order_spec.rb:#{n + 1}", exception: nil }
+      end
+      md = build_report(report_metrics: metrics.merge(failed_tests: failures), diff_unavailable_reason: "x`y " * 30_000)
+
+      expect(md.bytesize).to be <= described_class::MAX_BYTES
+      expect(md).to include("_Report truncated (")
+      expect(notice_line(md)).to start_with("#{marker} — ``x`y x`y").and end_with("…``")
+    end
+  end
+
   describe "branch and sha in the header" do
     let(:header) { exporter.build.lines.find { |line| line.start_with?("Branch:") }.to_s.strip }
 

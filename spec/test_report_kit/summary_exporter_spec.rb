@@ -151,6 +151,65 @@ RSpec.describe TestReportKit::SummaryExporter do
     end
   end
 
+  describe "why diff coverage is missing" do
+    let(:reason) { 'base branch "main" was not found locally or as origin/main (shallow or single-branch clone?)' }
+
+    def export_summary(**options)
+      described_class.new(metrics: metrics, diff_coverage: diff_coverage, config: config, **options).export
+      read_summary
+    end
+
+    context "without a diff coverage result" do
+      let(:diff_coverage) { nil }
+
+      it "records the reason next to the null verdict", :aggregate_failures do
+        summary = export_summary(diff_unavailable_reason: reason)
+
+        expect(summary["diff_coverage_unavailable_reason"]).to eq(reason)
+        expect(summary["diff_coverage_pct"]).to be_nil
+        expect(summary["diff_coverage_passed"]).to be_nil
+      end
+
+      it "writes null when there is no reason", :aggregate_failures do
+        expect(export_summary).to include("diff_coverage_unavailable_reason" => nil)
+        expect(export_summary(diff_unavailable_reason: nil)).to include("diff_coverage_unavailable_reason" => nil)
+        expect(export_summary(diff_unavailable_reason: " \n")).to include("diff_coverage_unavailable_reason" => nil)
+      end
+
+      it "keeps untrusted text as data", :aggregate_failures do
+        hostile = %(fatal: bad revision '`|</script>\n<b>"x"</b>')
+
+        expect(export_summary(diff_unavailable_reason: hostile)["diff_coverage_unavailable_reason"]).to eq(hostile)
+      end
+
+      it "writes the summary even when the reason is not valid UTF-8", :aggregate_failures do
+        summary = nil
+        expect { summary = export_summary(diff_unavailable_reason: "fatal: caf\xE9 perch\xC3\xA9".b) }.not_to raise_error
+
+        expect(summary["diff_coverage_unavailable_reason"]).to eq("fatal: caf\uFFFD perché")
+      end
+    end
+
+    it "is null when there is a diff coverage result, whatever was passed" do
+      expect(export_summary(diff_unavailable_reason: reason)).to include(
+        "diff_coverage_unavailable_reason" => nil, "diff_coverage_pct" => 82.2, "diff_coverage_passed" => false
+      )
+    end
+
+    it "changes nothing else in the summary", :aggregate_failures do
+      allow(Time).to receive(:now).and_return(Time.at(1_780_000_000))
+
+      [diff_coverage, nil].each do |diff|
+        build = ->(**options) { described_class.new(metrics: metrics, diff_coverage: diff, config: config, **options).send(:build_summary) }
+        baseline = build.call
+
+        expect(build.call(diff_unavailable_reason: nil)).to eq(baseline)
+        expect(build.call(diff_unavailable_reason: reason).except(:diff_coverage_unavailable_reason))
+          .to eq(baseline.except(:diff_coverage_unavailable_reason))
+      end
+    end
+  end
+
   describe "branch and sha" do
     it "uses TEST_REPORT_BRANCH and TEST_REPORT_SHA when given", :aggregate_failures do
       with_env("TEST_REPORT_BRANCH" => "feature/login", "TEST_REPORT_SHA" => "deadbee") do

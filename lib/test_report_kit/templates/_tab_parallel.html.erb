@@ -47,12 +47,12 @@
     <div class="table-title">Duration Balance</div>
   </div>
   <div style="padding: 16px 20px;">
-    <% max_dur = (pi["nodes"] || []).map { |n| n["duration"].to_f }.max || 1 -%>
+    <% max_dur = (pi["nodes"] || []).map { |n| n["duration"].to_f }.max -%>
     <% (pi["nodes"] || []).each do |n| -%>
     <div style="display: flex; align-items: center; gap: 12px; margin-bottom: 8px;">
       <div style="width: 60px; text-align: right; font-family: var(--mono); font-size: 11px; color: var(--text-muted); flex-shrink: 0;"><%= h(n["node"]) %></div>
       <div style="flex: 1; height: 22px; background: var(--bg-elevated); border-radius: 4px; overflow: hidden;">
-        <div style="width: <%= (n["duration"].to_f / max_dur * 100).round(0) %>%; height: 100%; background: var(--accent); opacity: 0.7; border-radius: 4px; display: flex; align-items: center; padding-left: 8px;">
+        <div style="width: <%= bar_pct(n["duration"], max_dur) %>%; height: 100%; background: var(--accent); opacity: 0.7; border-radius: 4px; display: flex; align-items: center; padding-left: 8px;">
           <span style="font-family: var(--mono); font-size: 10px; color: #fff; white-space: nowrap;"><%= format_duration_val(n["duration"]) %></span>
         </div>
       </div>

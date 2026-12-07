@@ -6,6 +6,19 @@ module TestReportKit
   class MetricsCalculator
     include Text
 
+    # FactoryProf's total is a duration in one of three forms, depending on who
+    # wrote the file:
+    #   "00:45.230"  test-prof 1.3.3-1.6.x, Float#duration: "%02d:%02d.%03d" of
+    #                minutes, seconds and milliseconds. Minutes are not capped at
+    #                59 and there is no hours field ("125:03.250"); further
+    #                base-60 groups are read anyway so "1:02:03" is not zero.
+    #   45.23        test-prof 1.7, the raw number of seconds.
+    #   "45.23s"     ParallelMerger, the sum over the nodes.
+    FACTORY_TIME_CLOCK_RE   = /\A\d+(?::\d+)+(?:\.\d+)?\z/
+    FACTORY_TIME_SECONDS_RE = /\A(\d+(?:\.\d+)?(?:e[+-]?\d+)?)\s*s?\z/i
+
+    private_constant :FACTORY_TIME_CLOCK_RE, :FACTORY_TIME_SECONDS_RE
+
     def initialize(simplecov_data:, rspec_data:, factory_prof_data:,
                    event_prof_data:, rspec_dissect_data:, git_churn_data:,
                    diff_coverage:, config: TestReportKit.configuration)
@@ -315,7 +328,7 @@ module TestReportKit
       stats = (@factory_prof["stats"] || []).map do |s|
         cascade_ratio = s["top_level_count"].to_i > 0 ? (s["total_count"].to_f / s["top_level_count"]).round(1) : 0
         dep_per_call = [(cascade_ratio - 1).round(1), 0].max
-        time_val = s["total_time"].is_a?(Numeric) ? s["total_time"] : 0
+        time_val = parse_factory_time(s["total_time"])
         count_pct = grand_total > 0 ? (s["total_count"].to_f / grand_total * 100).round(1) : 0
         time_pct = grand_time > 0 ? (time_val / grand_time * 100).round(1) : 0
         stub_saves = (s["total_count"] * 0.5).round
@@ -470,18 +483,35 @@ module TestReportKit
       @project_root_prefix ||= %r{\A#{Regexp.escape(utf8(@config.project_root))}/?}
     end
 
+    # "—" for anything but a finite number: #floor raises FloatDomainError on
+    # infinity, which a JSON file can carry (1e999 parses to it).
     def format_duration(seconds)
-      return "—" unless seconds
+      return "—" unless seconds.is_a?(Numeric) && seconds.to_f.finite?
 
       mins = (seconds / 60).floor
       secs = (seconds % 60).floor
       mins > 0 ? "#{mins}m #{secs}s" : "#{secs}s"
     end
 
-    def parse_factory_time(str)
-      return str if str.is_a?(Numeric)
-      return 0 unless str.is_a?(String)
-      str.sub(/s$/, "").to_f
+    # Seconds as a Float. 0.0 for anything that is not a duration (missing,
+    # malformed, negative, not finite), which every caller turns into a 0% share
+    # or a 0s saving. String#to_f alone is not enough: it stops at the first ":"
+    # and reads "00:45.230" as 0.0.
+    def parse_factory_time(value)
+      seconds =
+        case value
+        when Integer, Float then value.to_f
+        when String then parse_factory_time_text(utf8(value).strip)
+        end
+      seconds&.finite? && seconds.positive? ? seconds : 0.0
+    end
+
+    def parse_factory_time_text(text)
+      if text.match?(FACTORY_TIME_CLOCK_RE)
+        text.split(":").inject(0.0) { |seconds, part| (seconds * 60) + part.to_f }
+      elsif (match = text.match(FACTORY_TIME_SECONDS_RE))
+        match[1].to_f
+      end
     end
   end
 end

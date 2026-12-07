@@ -184,6 +184,23 @@ RSpec.describe TestReportKit::MetricsCalculator do
       expect(summary[:failure_count]).to eq(0)
       expect(summary[:pending_count]).to eq(23)
     end
+
+    # JSON has no NaN, but "1e999" parses to Infinity, and Infinity#floor raises
+    # FloatDomainError.
+    it "shows a dash for a duration that is not a finite number", :aggregate_failures do
+      summary_for = lambda do |duration|
+        described_class.new(
+          simplecov_data: nil, rspec_data: { "summary" => { "duration" => duration, "example_count" => 1 } },
+          factory_prof_data: nil, event_prof_data: nil, rspec_dissect_data: nil, git_churn_data: nil,
+          diff_coverage: nil, config: config
+        ).call[:rspec_summary]
+      end
+
+      [Float::INFINITY, Float::NAN, "342.7", nil].each do |duration|
+        expect(summary_for.call(duration)[:duration_formatted]).to eq("—"), "for #{duration.inspect}"
+      end
+      expect(summary_for.call(342)[:duration_formatted]).to eq("5m 42s")
+    end
   end
 
   describe "slowest_tests" do
@@ -224,6 +241,97 @@ RSpec.describe TestReportKit::MetricsCalculator do
       health = result[:factory_health]
       expect(health[:suggestions]).to be_an(Array)
       expect(health[:suggestions].any? { |s| s[:factory] == "order_item" }).to be true
+    end
+
+    # Each factory's share of the time spent in factories. The grand total is a
+    # duration whose form depends on who wrote the file: test-prof 1.3.3-1.6.x
+    # prints Float#duration ("%02d:%02d.%03d" -- minutes and seconds, minutes not
+    # capped at 59, no hours field), test-prof 1.7 writes the raw number of
+    # seconds, and ParallelMerger writes "<seconds>s".
+    describe "time share" do
+      def health_for(total_time, stats: [{ "name" => "order", "total_count" => 10, "top_level_count" => 10, "total_time" => 9.0 }])
+        described_class.new(
+          simplecov_data: nil, rspec_data: nil, event_prof_data: nil, rspec_dissect_data: nil,
+          git_churn_data: nil, diff_coverage: nil, config: config,
+          factory_prof_data: { "total_count" => 10, "total_top_level_count" => 10, "total_time" => total_time, "stats" => stats }
+        ).call[:factory_health]
+      end
+
+      def time_pct_for(total_time)
+        health_for(total_time)[:stats].first[:time_pct]
+      end
+
+      it "is computed from test-prof's own MM:SS.mmm total" do
+        expect(time_pct_for("00:45.000")).to eq(20.0) # 9s of 45s
+      end
+
+      it "reads every form the total can take", :aggregate_failures do
+        {
+          "00:45.230" => 45.23,       # test-prof <= 1.6
+          "01:30.500" => 90.5,
+          "125:03.250" => 7503.25,    # minutes are not capped at 59
+          "1:02:03.5" => 3723.5,      # hours, should a writer ever split them out
+          "45.23s" => 45.23,          # ParallelMerger
+          "45.23 s" => 45.23,
+          "0.0s" => 0.0,
+          "1.0e+16s" => 1.0e16,       # Float#to_s of a very large merged total
+          "45.23" => 45.23,
+          " 45.23s\n" => 45.23,
+          45.23 => 45.23,             # test-prof 1.7
+          45 => 45.0
+        }.each do |value, seconds|
+          parsed = calculator.send(:parse_factory_time, value)
+
+          expect(parsed).to eq(seconds), "#{value.inspect} parsed as #{parsed.inspect}"
+          expect(parsed).to be_a(Float), "#{value.inspect} is not a Float"
+        end
+      end
+
+      it "reads anything else as zero seconds", :aggregate_failures do
+        [nil, "", "   ", "s", "fast", "12 apples", "00:45.230s", "1:xx", ":30", "30:", "-5s", "-00:05.000",
+         Float::NAN, Float::INFINITY, -1.5, [45], { "seconds" => 45 }, true].each do |value|
+          parsed = calculator.send(:parse_factory_time, value)
+
+          expect(parsed).to eq(0.0), "#{value.inspect} parsed as #{parsed.inspect}"
+          expect(parsed).to be_a(Float), "#{value.inspect} is not a Float"
+        end
+      end
+
+      it "reads a total that is not tagged UTF-8" do
+        expect(calculator.send(:parse_factory_time, "00:45.230".dup.force_encoding(Encoding::ASCII_8BIT))).to eq(45.23)
+      end
+
+      it "is zero, not an error, when the total is missing or unreadable", :aggregate_failures do
+        expect(time_pct_for(nil)).to eq(0)
+        expect(time_pct_for("n/a")).to eq(0)
+        expect(time_pct_for("00:00.000")).to eq(0)
+      end
+
+      it "is the same whether the total is test-prof's or a merged one", :aggregate_failures do
+        expect(time_pct_for("01:30.000")).to eq(10.0)
+        expect(time_pct_for("90.0s")).to eq(10.0)
+        expect(time_pct_for(90.0)).to eq(10.0)
+      end
+
+      it "reads a per-factory time written as a duration string the same way", :aggregate_failures do
+        stats = [
+          { "name" => "order", "total_count" => 40, "top_level_count" => 40, "total_time" => "00:09.000" },
+          { "name" => "user", "total_count" => 40, "top_level_count" => 40, "total_time" => "4.5s" },
+          { "name" => "item", "total_count" => 40, "top_level_count" => 40, "total_time" => nil }
+        ]
+        order, user, item = health_for("00:45.000", stats: stats)[:stats]
+
+        expect(order).to include(time_pct: 20.0, stub_time_saved: 4.5)
+        expect(user).to include(time_pct: 10.0, stub_time_saved: 2.3)
+        expect(item).to include(time_pct: 0.0, stub_time_saved: 0.0)
+      end
+
+      it "passes the times through for display as they were written", :aggregate_failures do
+        health = health_for("00:45.230")
+
+        expect(health[:total_time]).to eq("00:45.230")
+        expect(health[:stats].first[:total_time]).to eq(9.0)
+      end
     end
   end
 

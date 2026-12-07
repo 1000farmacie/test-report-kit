@@ -459,6 +459,221 @@ RSpec.describe TestReportKit::Generator do
     end
   end
 
+  describe "why diff coverage is missing" do
+    let(:diff_coverage) { nil }
+    let(:reason) { 'base branch "main" was not found locally or as origin/main (shallow or single-branch clone?)' }
+    let(:options) { { diff_unavailable_reason: reason } }
+    let(:generator) do
+      described_class.new(metrics: metrics, diff_coverage: diff_coverage, data_loader: data_loader, config: config, **options)
+    end
+    let(:html) { generate_html }
+    let(:diff_tab) { html[/id="tab-diff">(.*?)<div class="tab-content"/m, 1].to_s }
+
+    def html_for(diff: diff_coverage, **generator_options)
+      described_class.new(metrics: metrics, diff_coverage: diff, data_loader: data_loader, config: config, **generator_options).generate
+      read_html
+    end
+
+    it "says not computed, with the reason, on the card and in the tab", :aggregate_failures do
+      expect(card_text(html, "Diff Coverage")).to eq("Diff Coverage N/A not computed — #{reason.gsub('"', '&quot;')}")
+      expect(visible_text(diff_tab)).to start_with("Diff coverage: not computed #{reason.gsub('"', '&quot;')}")
+      expect(diff_tab).not_to include("Diff coverage is not available")
+    end
+
+    it "is neither a pass nor a fail", :aggregate_failures do
+      expect(generator.send(:diff_gate)).to be_nil
+      expect(generator.send(:diff_gate_color)).to eq("var(--text-muted)")
+      expect(html).not_to include("border-color: rgba(239, 68, 68, 0.3);\">")
+      expect(html).to include(%(<div class="card-glow" style="background: var(--text-muted);"></div>\n    <div class="card-label">Diff Coverage</div>))
+      expect(diff_tab).not_to match(/badge-(pass|fail)|var\(--(red|green|yellow)\)/)
+      expect(html).not_to include('name="scope"')
+    end
+
+    context "with markup in the reason" do
+      let(:reason) { %(fatal: bad revision '<img src=x onerror="alert(1)">' & </div></script><script>alert(2)</script>) }
+
+      it "escapes it everywhere it is shown", :aggregate_failures do
+        escaped = "fatal: bad revision &#39;&lt;img src=x onerror=&quot;alert(1)&quot;&gt;&#39; &amp; " \
+                  "&lt;/div&gt;&lt;/script&gt;&lt;script&gt;alert(2)&lt;/script&gt;"
+
+        expect(html.scan(escaped).size).to eq(2)
+        expect(html).not_to include("<img src=x")
+        expect(html).not_to include("<script>alert(2)")
+      end
+    end
+
+    context "with a reason that is not valid UTF-8" do
+      let(:reason) { "fatal: caf\xE9 perch\xC3\xA9".b }
+
+      it "still renders the dashboard", :aggregate_failures do
+        expect { html }.not_to raise_error
+
+        expect(html).to be_valid_encoding
+        expect(card_text(html, "Diff Coverage")).to eq("Diff Coverage N/A not computed — fatal: caf\uFFFD perché")
+      end
+    end
+
+    it "renders exactly as before without a reason", :aggregate_failures do
+      allow(Time).to receive(:now).and_return(Time.at(1_780_000_000))
+      baseline = html_for
+
+      expect(baseline).to include("Diff coverage is not available")
+      expect(card_text(baseline, "Diff Coverage")).to eq("Diff Coverage N/A no diff available")
+      expect(baseline).not_to include("not computed")
+      expect(html_for(diff_unavailable_reason: nil)).to eq(baseline)
+      expect(html_for(diff_unavailable_reason: "")).to eq(baseline)
+      expect(html_for(diff_unavailable_reason: " \n")).to eq(baseline)
+    end
+
+    context "when there is a diff coverage result" do
+      let(:diff_coverage) do
+        TestReportKit::DiffCoverage::Result.new(
+          base_branch: "main", base_sha: "abc1234", head_sha: "def5678",
+          total_changed_lines: 3, executable_changed_lines: 3, covered_changed_lines: 3, uncovered_changed_lines: 0,
+          diff_coverage_pct: 100.0, threshold: 90, passed: true, files: []
+        )
+      end
+
+      it "ignores the reason" do
+        allow(Time).to receive(:now).and_return(Time.at(1_780_000_000))
+
+        expect(html_for(diff_unavailable_reason: reason)).to eq(html_for)
+      end
+    end
+  end
+
+  describe "parallel tab" do
+    let(:nodes) do
+      [
+        { "node" => "node_1", "examples" => 1, "duration" => 0.0, "failures" => 0, "slowest_test" => "adds", "slowest_duration" => 0.0 },
+        { "node" => "node_2", "examples" => 1, "duration" => 0.0, "failures" => 0, "slowest_test" => "subtracts", "slowest_duration" => 0.0 }
+      ]
+    end
+    let(:parallel_info) do
+      { "node_count" => nodes.size, "wall_clock_seconds" => 0.0, "total_cpu_seconds" => 0.0, "efficiency" => 0, "nodes" => nodes, "balance" => [] }
+    end
+    let(:parallel_tab) { generate_html[/id="tab-parallel">(.*)\z/m, 1].to_s }
+    let(:bar_widths) { parallel_tab.scan(/<div style="width: (\S+)%; height: 100%; background: var\(--accent\)/).flatten }
+
+    before { allow(data_loader).to receive(:parallel_info_data).and_return(parallel_info) }
+
+    # Two shards whose only spec ran in under half a millisecond: every node's
+    # duration rounds to 0.0, so the longest one is 0.0 too.
+    context "when every node took no measurable time" do
+      it "renders empty bars instead of dividing zero by zero", :aggregate_failures do
+        expect { generate_html }.not_to raise_error
+
+        expect(bar_widths).to eq(%w[0 0])
+        expect(parallel_tab).to include("node_1").and include("node_2")
+      end
+    end
+
+    context "when the nodes took different times" do
+      let(:nodes) do
+        super().each_with_index.map { |node, index| node.merge("duration" => [30.0, 12.0][index]) }
+      end
+
+      it "sizes each bar against the slowest node" do
+        expect(bar_widths).to eq(%w[100 40])
+      end
+    end
+
+    context "when a node has no usable duration" do
+      let(:nodes) do
+        super().each_with_index.map { |node, index| node.merge("duration" => [nil, "n/a"][index]) }
+      end
+
+      it "renders empty bars" do
+        expect(bar_widths).to eq(%w[0 0])
+      end
+    end
+
+    context "with no nodes at all" do
+      let(:nodes) { [] }
+
+      it "renders the tab without bars", :aggregate_failures do
+        expect { generate_html }.not_to raise_error
+        expect(bar_widths).to be_empty
+      end
+    end
+  end
+
+  describe "#bar_pct" do
+    it "is the share of the whole as a whole percentage", :aggregate_failures do
+      expect(generator.send(:bar_pct, 12.0, 30.0)).to eq(40)
+      expect(generator.send(:bar_pct, 30, 30)).to eq(100)
+      expect(generator.send(:bar_pct, 1, 3)).to eq(33)
+    end
+
+    it "is 0 when there is nothing to take a share of", :aggregate_failures do
+      [[0.0, 0.0], [5.0, 0.0], [0, 0], [nil, nil], [5.0, nil], ["n/a", "n/a"], [Float::NAN, 1.0], [1.0, Float::NAN],
+       [Float::INFINITY, Float::INFINITY], [{}, []]].each do |part, whole|
+        expect(generator.send(:bar_pct, part, whole)).to eq(0), "#{part.inspect} of #{whole.inspect}"
+      end
+    end
+
+    it "stays within the bar", :aggregate_failures do
+      expect(generator.send(:bar_pct, 45.0, 30.0)).to eq(100)
+      expect(generator.send(:bar_pct, -5.0, 30.0)).to eq(0)
+    end
+  end
+
+  describe "#format_duration_val" do
+    it "formats milliseconds, seconds and minutes", :aggregate_failures do
+      expect(generator.send(:format_duration_val, 0.0)).to eq("0ms")
+      expect(generator.send(:format_duration_val, 0.042)).to eq("42ms")
+      expect(generator.send(:format_duration_val, 1.24)).to eq("1.2s")
+      expect(generator.send(:format_duration_val, 150)).to eq("2m 30s")
+    end
+
+    it "shows a dash for a value that is not a duration instead of raising", :aggregate_failures do
+      expect(generator.send(:format_duration_val, nil)).to eq("—")
+      expect(generator.send(:format_duration_val, Float::NAN)).to eq("—")
+      expect(generator.send(:format_duration_val, Float::INFINITY)).to eq("—")
+    end
+  end
+
+  describe "factory times" do
+    let(:factories_tab) { generate_html[/id="tab-factories">(.*?)<div class="tab-content"/m, 1].to_s }
+    let(:header) { visible_text(factories_tab[/<div class="table-header">(.*?)<table>/m, 1]) }
+    # The "Time" share of the first factory in the ranking (:order, 12.5s).
+    let(:first_time_share) { factories_tab[%r{<span>Time</span>\s*<span[^>]*>([^<]*)</span>}, 1] }
+
+    context "with the total as test-prof <= 1.6 writes it" do
+      let(:factory_prof_data) { super().merge("total_time" => "00:45.230") }
+
+      it "shows it as written and computes each factory's share of it", :aggregate_failures do
+        expect(header).to end_with("15,832 total creates · 00:45.230")
+        expect(first_time_share).to eq("27.6%") # 12.5s of 45.23s
+        expect(factories_tab).to include('<div style="width: 27.6%; height: 100%; background: var(--orange);')
+      end
+    end
+
+    context "with the total as test-prof 1.7 writes it" do
+      let(:factory_prof_data) { super().merge("total_time" => 45.230912) }
+
+      it "shows it in seconds, like the per-factory times", :aggregate_failures do
+        expect(header).to end_with("15,832 total creates · 45.2s")
+        expect(first_time_share).to eq("27.6%")
+      end
+    end
+
+    context "with a merged total" do
+      it "shows it as written", :aggregate_failures do
+        expect(header).to end_with("15,832 total creates · 45.23s")
+        expect(first_time_share).to eq("27.6%")
+      end
+    end
+
+    it "formats a time for display", :aggregate_failures do
+      expect(generator.send(:format_factory_time, 12.54)).to eq("12.5s")
+      expect(generator.send(:format_factory_time, 3)).to eq("3s")
+      expect(generator.send(:format_factory_time, "00:45.230")).to eq("00:45.230")
+      expect(generator.send(:format_factory_time, nil)).to eq("")
+      expect(generator.send(:format_factory_time, "caf\xE9".b)).to eq("caf\uFFFD")
+    end
+  end
+
   describe "branch and sha in the header" do
     let(:header_meta) { generate_html[/<div class="header-meta">(.*?)<button|<div class="header-meta">(.*?)<\/div>/m].to_s }
 

@@ -133,6 +133,12 @@
   </div>
 </div>
 
+<% elsif diff_unavailable_reason -%>
+<div class="empty-state">
+  <div style="font-size: 14px; font-weight: 700; color: var(--text-secondary);">Diff coverage: not computed</div>
+  <div style="font-family: var(--mono); font-size: 12px; margin-top: 8px; overflow-wrap: anywhere;"><%= h(diff_unavailable_reason) %></div>
+  <div style="font-size: 12px; margin-top: 8px;">The changed lines were not checked. This is not a pass.</div>
+</div>
 <% else -%>
 <div class="empty-state">
   Diff coverage is not available. This report was either generated on the base branch or git diff could not be computed.

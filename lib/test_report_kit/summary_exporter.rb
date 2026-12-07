@@ -10,10 +10,14 @@ module TestReportKit
   class SummaryExporter
     include Text
 
-    def initialize(metrics:, diff_coverage:, config: TestReportKit.configuration)
-      @metrics       = metrics
-      @diff_coverage = diff_coverage
-      @config        = config
+    # diff_unavailable_reason: why there is no diff coverage result (nil when there
+    # is nothing to explain). Untrusted text: it can quote a branch name and git's
+    # stderr.
+    def initialize(metrics:, diff_coverage:, config: TestReportKit.configuration, diff_unavailable_reason: nil)
+      @metrics                 = metrics
+      @diff_coverage           = diff_coverage
+      @config                  = config
+      @diff_unavailable_reason = diff_unavailable_reason
     end
 
     def export
@@ -50,6 +54,9 @@ module TestReportKit
         # true / false / null. null = no verdict (no diff, or no executable line
         # changed); consumers must compare with `== false`, as Runner does.
         diff_coverage_passed: @diff_coverage&.passed,
+        # Tells the two null verdicts apart: a String when the diff could not be
+        # computed, null when there was nothing to compute (or there is a result).
+        diff_coverage_unavailable_reason: diff_unavailable_reason,
         diff_coverage_threshold: @diff_coverage&.threshold || @config.diff_coverage_threshold,
         diff_changed_lines: @diff_coverage&.total_changed_lines,
         diff_executable_lines: @diff_coverage&.executable_changed_lines,
@@ -92,6 +99,14 @@ module TestReportKit
       when Array then value.map { |item| json_safe(item) }
       else value
       end
+    end
+
+    # nil unless diff coverage is missing and a reason was given.
+    def diff_unavailable_reason
+      return nil if @diff_coverage
+
+      reason = utf8(@diff_unavailable_reason).strip
+      reason.empty? ? nil : reason
     end
 
     def uncovered_files_summary

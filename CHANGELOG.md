@@ -4,6 +4,84 @@ All notable changes to `test_report_kit` are documented in this file. Format fol
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-07
+
+Upgrade notes — numbers that change without any change in your code:
+
+- **Branch coverage is now really collected** when the gem generates the SimpleCov
+  setup. It was reported as 0% before. It costs memory; `config.branch_coverage = false`
+  turns it off.
+- **Line coverage can drop to its true value** on SimpleCov 1.x: files that no test
+  loaded are now counted as uncovered, as SimpleCov's own report does.
+- **Factory counts in a merged report halve** to their true value (each shard's
+  FactoryProf file was read twice).
+- **Peak memory is the RSpec process's**, not the launcher's, so the figure rises.
+- **Enabled gates fail when they cannot be evaluated**, and are applied by
+  `generate` and `merge` too.
+
+### Added
+- **`test_report_kit` executable** (`bundle exec test_report_kit full|coverage|profile|generate|merge`).
+  Runs the same commands as the rake tasks without booting the host application, so a CI
+  job that only merges artifacts needs no database or Redis. Settings come from
+  `--config PATH`, `config/test_report_kit.rb` or `.test_report_kit.rb`.
+- **`config.branch_coverage`** (default `true`) controls branch coverage in the generated
+  SimpleCov setup.
+- **Branch name on detached checkouts.** When git answers `HEAD` (pull requests in GitHub
+  Actions), the report uses `GITHUB_HEAD_REF`, then `GITHUB_REF_NAME`. `TEST_REPORT_BRANCH`
+  still wins.
+- **`DiffCoverage#unavailable_reason`** tells "nothing to check" apart from "could not be
+  computed" (base branch not fetched, git failing, git missing). The reason is printed
+  once, shown in `report.md` and the dashboard, and written to `summary.json` as
+  `diff_coverage_unavailable_reason`.
+- **CI for the gem itself**: the suite runs on Ruby 3.1–3.4, and once without a UTF-8 locale.
+
+### Fixed
+- **Branch coverage was always 0% and boot-loaded files were missing** when the host's
+  `rails_helper.rb` started SimpleCov. RSpec loads what `.rspec` requires before
+  command-line `--require`s, so the host's `SimpleCov.start` ran first and the gem's
+  could no longer enable branches. The generated setup is now loaded before RSpec starts.
+- **"Diff Coverage N/A (gate 90% — FAIL)"** for changes with no executable line. The
+  report now says there is no verdict.
+- **Coverage gates were skipped** by `test_report:generate` and `test_report:merge`, and
+  passed when there was no coverage data or the diff could not be computed.
+- **A killed RSpec run crashed the rake task** with a `TypeError`. It now reports the
+  signal, hints at out-of-memory for `SIGKILL`, still writes the report and exits with
+  128 + signal number.
+- **Peak memory was the rake process's own**, not the test run's.
+- **Merged reports lost data**: FactoryProf total time was always `0.0s`, EventProf and
+  RSpecDissect totals and per-suite times were dropped, and branch hit counts from
+  several SimpleCov results overwrote each other instead of adding up.
+- **Reports crashed without a UTF-8 locale** (`LANG` unset or `C`) on the first
+  non-ASCII byte in a template, source file, git diff or test output. Everything is read
+  as UTF-8 and invalid bytes are replaced.
+- **`report.md` truncation** could cut inside a multi-byte character (which then crashed
+  the dashboard) and inside a code block (so the truncation notice rendered as code). It
+  now cuts on a line boundary and closes an open block.
+- **Factory time share was 0% on a single run**: FactoryProf's `MM:SS.mmm` total was
+  parsed as zero.
+- **The Parallel tab crashed** when every node's duration was zero.
+- **Source links were broken** when `github_url` ended with a slash, and short SHAs were
+  cut to seven characters even when git needed more to be unambiguous.
+- **Changed Ruby files with non-ASCII names** were silently left out of diff coverage.
+- **`git diff` settings in the user's git config** (`diff.noprefix`,
+  `diff.mnemonicPrefix`, external diff tools) made every diff look empty.
+- **A `.resultset.json` that is not a JSON object** raised instead of being skipped.
+
+### Changed
+- `summary.json`: `branch_coverage_pct` is `null` (not `0.0`) when no branch data was
+  collected, and `peak_memory_mb` is `null` when it could not be sampled. The dashboard
+  and `report.md` show "—" or leave the row out.
+- `rake test_report:merge` prints "No artifact directories found" to stderr, accepts an
+  existing directory whose name contains glob characters, and reads one FactoryProf file
+  per node.
+- The generated SimpleCov setup uses `skip` / `group` on SimpleCov 1.x, which no longer
+  prints ten deprecation warnings per run.
+- Over-tested detection maps a source file to its specs the same way the PR section does
+  (`app/**` and `lib/**` only).
+
+### Removed
+- Two unreferenced screenshots from the repository root.
+
 ## [0.4.4] - 2026-09-11
 
 ### Security

@@ -9,7 +9,7 @@ RSpec coverage + profiling HTML dashboard. Reads SimpleCov and test-prof output 
 ```ruby
 # Gemfile
 group :test do
-  gem "test_report_kit", github: "1000farmacie/test-report-kit", tag: "v0.3.1"
+  gem "test_report_kit", github: "1000farmacie/test-report-kit", tag: "v0.5.0"
   gem "simplecov", require: false
   gem "simplecov-json", require: false
   gem "test-prof", "~> 1.0"
@@ -85,7 +85,6 @@ bundle exec test_report_kit --version
 - `full` / `coverage` / `profile` still run `bundle exec rspec` as a subprocess, so the application boots once (inside RSpec) instead of twice (rake, then RSpec). `TEST_REPORT_SPECS` and `TEST_ENV_NUMBER` work as before.
 - `generate` and `merge` only read and write files. They need the bundle installed, but no database, no Redis and no application config.
 - `merge` takes the same glob as the rake task (default `test-results-*`). Quote it, or let the shell expand it: several arguments are accepted, and one that names an existing directory is used as is, even if the name contains glob characters such as `[` or `{`. The default applies only when no argument is given — an empty one (`merge "$UNSET_VARIABLE"`) matches nothing and fails.
-- One figure changes: the "peak memory" stat is the memory of the process that launches RSpec, not of RSpec itself. Under rake that process is a booted Rails application; under `full` / `coverage` / `profile` it is a small plain Ruby process (about 20 MB), so the figure drops and no longer says anything about the test run.
 - The exit status is the one the rake task would give: RSpec's status for the run commands (or `1` when a `fail_on_*` gate fails), `1` for a usage or config error, and `1` when `merge` matches no directory. Errors go to stderr.
 
 ### Configuration file
@@ -167,8 +166,44 @@ The shards can switch from `bundle exec rake test_report:full` to `bundle exec t
 | `github_url` | `nil` | Enables source links |
 | `event_prof_event` | `factory.create` | EventProf event |
 | `profilers` | `[:factory_prof, :rspec_dissect, :event_prof]` | Enabled profilers |
+| `branch_coverage` | `true` | Collect branch coverage in the SimpleCov setup the gem generates |
 | `fail_on_coverage` | `false` | Exit 1 if below `coverage_threshold` |
 | `fail_on_diff_coverage` | `false` | Exit 1 if below `diff_coverage_threshold` |
+
+### Coverage gates
+
+`fail_on_coverage` and `fail_on_diff_coverage` apply to every command that produces a report with coverage in it: `full`, `coverage`, `generate` and `merge` (not `profile`, which collects no coverage).
+
+- A failing or killed test run keeps its own exit code; the gates are only evaluated after a green run.
+- An enabled gate that cannot be evaluated **fails**: no coverage data, an unreadable `summary.json`, or a diff that could not be computed (base branch not fetched, git missing). The reason is printed, and shown in the report.
+- A diff with nothing to measure passes: on the base branch itself, or when the change touches no executable line of `app/` or `lib/`.
+
+### Branch coverage and memory
+
+When the gem generates the SimpleCov setup (no `SimpleCov.start` in `.simplecov` or `spec/spec_helper.rb`), it loads that setup before RSpec reads `.rspec`, so coverage starts before the application boots and branch coverage is on. Branch coverage makes Ruby keep more data per file. If a CI shard runs out of memory — RSpec killed by `SIGKILL`, reported as exit code 137 — set `config.branch_coverage = false`.
+
+A `rails_helper.rb` that starts SimpleCov itself should skip that when the gem is driving it:
+
+```ruby
+# spec/rails_helper.rb
+if ENV["CI"] && !ENV["TEST_REPORT_KIT_SIMPLECOV"]
+  require "simplecov"
+  SimpleCov.start "rails"
+end
+```
+
+### Environment variables
+
+| Variable | Purpose |
+|----------|---------|
+| `TEST_REPORT_SPECS` | Space-separated spec paths to run (parallel shards) |
+| `TEST_ENV_NUMBER` | Shard identifier, becomes part of SimpleCov's `command_name` |
+| `TEST_REPORT_BRANCH` | Branch name shown in the report. Default: git, then `GITHUB_HEAD_REF` / `GITHUB_REF_NAME` when the checkout is a detached commit (pull requests in GitHub Actions) |
+| `TEST_REPORT_SHA` | Commit used for source links. Default: `git rev-parse --short HEAD` |
+| `TEST_REPORT_PR_NUMBER` | Pull request number, enables PR-diff links in `report.md` |
+| `TEST_REPORT_KIT_SIMPLECOV` | Set by the gem for the RSpec process when it drives SimpleCov (read it, do not set it) |
+
+A variable that is set but empty counts as not set.
 
 ### What "diff coverage" means here
 
@@ -195,7 +230,7 @@ All written to `output_dir` (default `tmp/test_report/`):
 | `index.html` | Dashboard (self-contained, open in browser) |
 | `summary.json` | CI consumption (PR comments, threshold gates) |
 | `report.md` | Markdown report with action items (for AI/code review tools) |
-| `resource_usage.json` | Peak memory (MB), CPU time (user/system seconds) |
+| `resource_usage.json` | Peak memory of the RSpec process (MB, `null` if it could not be sampled), CPU time (user/system seconds) |
 | `rspec_results.json` | Raw RSpec JSON output |
 | `factory_prof.json` | FactoryProf data |
 | `event_prof.json` | EventProf data |
@@ -296,9 +331,10 @@ Runner → shells out to rspec with ENV vars (FPROF, EVENT_PROF, RD_PROF)
        → DataLoader reads all JSON outputs
        → DiffCoverage parses git diff + cross-refs SimpleCov
        → MetricsCalculator computes risk scores + insights
+       → MarkdownExporter writes report.md
        → Generator renders ERB templates → single HTML
        → SummaryExporter writes summary.json
-       → MarkdownExporter writes report.md
+       → coverage gates decide the exit code
 ```
 
 ## Development
@@ -307,7 +343,9 @@ Runner → shells out to rspec with ENV vars (FPROF, EVENT_PROF, RD_PROF)
 git clone git@github.com:1000farmacie/test-report-kit.git
 cd test-report-kit
 docker compose build
-docker compose run --rm gem bundle exec rspec   # 87 specs
+docker compose run --rm gem bundle exec rspec
 ```
+
+Without Docker: `bundle install && bundle exec rspec`. The suite must pass with and without a UTF-8 locale (`env -u LANG -u LC_ALL -u LC_CTYPE bundle exec rspec`); CI runs both.
 
 MIT License

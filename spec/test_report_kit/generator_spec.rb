@@ -376,6 +376,40 @@ RSpec.describe TestReportKit::Generator do
       end
     end
 
+    # "<!--" puts the HTML tokenizer in its escaped script states; a "<script"
+    # after it then makes the parser skip the element's real closing tag, and the
+    # dashboard's own script is swallowed as text.
+    it "neutralises a comment opener in the embedded markdown", :aggregate_failures do
+      generator.instance_variable_set(:@markdown_content, "x = '<!--<script>'\n")
+
+      expect(generator.send(:embedded_markdown)).to eq("x = '<\\!--<script>'\n")
+      expect(generator.send(:embedded_markdown)).not_to include("<!--")
+    end
+
+    # The page takes one backslash away again on download (dashboard.html.erb), so
+    # the escape has to be exactly reversible -- also for text that already holds
+    # the escaped form.
+    it "escapes the embedded markdown reversibly", :aggregate_failures do
+      undo = ->(text) { text.gsub(%r{<\\(\\*(?:/script|!--))}i) { "<#{Regexp.last_match(1)}" } }
+      originals = ["a</script>b", "a</SCRIPT >b", "a<!--b", "a<\\/script>b", "a<\\\\!--b", "plain <b> text \\ <\\ x"]
+
+      originals.each do |original|
+        generator.instance_variable_set(:@markdown_content, original)
+        embedded = generator.send(:embedded_markdown)
+
+        expect(embedded).not_to match(%r{</script|<!--}i)
+        expect(undo.call(embedded)).to eq(original)
+      end
+    end
+
+    it "undoes the escape in the download handler" do
+      handler = <<~'JS'.chomp
+        md.textContent.replace(/<\\(\\*(?:\/script|!--))/gi, '<$1')
+      JS
+
+      expect(generate_html).to include(handler)
+    end
+
     it "neutralises every script-closer variant in the embedded markdown" do
       variants = ["a</SCRIPT>b", "a</script >b", "a</script/>b", "a</script\tb", "a</script\nb", "a</script>b"]
 
@@ -485,6 +519,7 @@ RSpec.describe TestReportKit::Generator do
       expect(generator.send(:diff_gate_color)).to eq("var(--text-muted)")
       expect(html).not_to include("border-color: rgba(239, 68, 68, 0.3);\">")
       expect(html).to include(%(<div class="card-glow" style="background: var(--text-muted);"></div>\n    <div class="card-label">Diff Coverage</div>))
+      expect(html).to include(%(<div class="card-value" style="color: var(--text-muted);">N/A</div>\n    <div class="card-sub" style="overflow-wrap: anywhere;">not computed))
       expect(diff_tab).not_to match(/badge-(pass|fail)|var\(--(red|green|yellow)\)/)
       expect(html).not_to include('name="scope"')
     end

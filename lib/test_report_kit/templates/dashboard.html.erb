@@ -534,7 +534,10 @@ if (dlBtn) {
   dlBtn.addEventListener('click', function() {
     const md = document.getElementById('report-md');
     if (!md) return;
-    const blob = new Blob([md.textContent], { type: 'text/markdown' });
+    // The generator put a backslash after the "<" of anything that could end
+    // this element early ("</script", "<!--"); take exactly that one away again.
+    const text = md.textContent.replace(/<\\(\\*(?:\/script|!--))/gi, '<$1');
+    const blob = new Blob([text], { type: 'text/markdown' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;

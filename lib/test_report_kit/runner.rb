@@ -34,14 +34,20 @@ module TestReportKit
     #   console, in rspec_results.json and in the dashboard — and, worse, would be the
     #   only frames left of a failure raised wholly inside gems, where RSpec otherwise
     #   falls back to printing the full backtrace. Hence the extra exclusion pattern;
-    #   requiring rspec/core here is what the executable does first anyway.
+    #   requiring rspec/core here is what the executable does first anyway. The
+    #   pattern is added again from a before(:suite) hook: a host that assigns its
+    #   own list (`config.backtrace_exclusion_patterns = [...]`) would otherwise
+    #   drop it while its helpers load.
     RSPEC_BOOTSTRAP = [
       'rspec = Gem.bin_path("rspec-core", "rspec")',
       "$PROGRAM_NAME = rspec",
       "require ARGV.shift",
       'Process.setproctitle([rspec, *ARGV].join(" "))',
       'require "rspec/core"',
-      'RSpec.configuration.backtrace_exclusion_patterns << /\A-e:\d+:in /',
+      'own_frames = /\A-e:\d+:in /',
+      "hide_own_frames = proc { RSpec.configuration.backtrace_exclusion_patterns.push(own_frames).uniq! }",
+      "hide_own_frames.call",
+      "RSpec.configuration.before(:suite, &hide_own_frames)",
       "load rspec"
     ].join("; ").freeze
 

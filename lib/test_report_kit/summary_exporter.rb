@@ -92,11 +92,15 @@ module TestReportKit
     # paths of changed files are whatever bytes `git diff` printed -- in the
     # locale's encoding, ASCII-8BIT or US-ASCII when none is set. A summary with
     # one replaced character beats no summary.json for the CI gate to read.
+    # The same goes for a number that is not finite (a rate over zero seconds,
+    # say): JSON has no Infinity or NaN and JSON.generate raises on them, so they
+    # become null -- unknown, not zero.
     def json_safe(value)
       case value
       when String then utf8(value)
       when Hash then value.transform_values { |item| json_safe(item) }
       when Array then value.map { |item| json_safe(item) }
+      when Float then value.finite? ? value : nil
       else value
       end
     end

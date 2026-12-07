@@ -205,14 +205,12 @@ module TestReportKit
       utf8(text).gsub(/[[:space:][:cntrl:]]+/, " ").strip
     end
 
-    # `text` as an inline code span. CommonMark: a span opened by a run of N
-    # backticks ends at the next run of exactly N, so the delimiter is one longer
-    # than any run inside. A space on each side (stripped by the renderer) keeps
-    # a leading or trailing backtick from joining the delimiter.
+    # `text` as an inline code span, its own backticks turned into apostrophes.
+    # CommonMark would let a longer delimiter carry them, but GitHub's parser
+    # stops matching backtick runs past 80 in a row, so a long enough run inside
+    # would end the span early and put the rest of the text back in play.
     def code_span(text)
-      delimiter = "`" * (text.scan(/`+/).map(&:length).max.to_i + 1)
-      padding = text.start_with?("`") || text.end_with?("`") ? " " : ""
-      "#{delimiter}#{padding}#{text}#{padding}#{delimiter}"
+      "`#{text.tr('`', "'")}`"
     end
 
     # Lists individual failing tests with file:line, description, and exception

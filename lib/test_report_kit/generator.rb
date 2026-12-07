@@ -14,6 +14,11 @@ module TestReportKit
 
     TEMPLATE_DIR = File.expand_path("templates", __dir__)
 
+    # What must not appear as written inside the <script type="text/plain"> that
+    # carries report.md (see #embedded_markdown): a script closer or a comment
+    # opener, with any backslashes an earlier escape put after the "<".
+    EMBEDDED_MARKDOWN_BREAKOUT_RE = %r{<(\\*(?:/script|!--))}i
+
     # diff_unavailable_reason: why there is no diff coverage result (nil when there
     # is nothing to explain). Untrusted text: it can quote a branch name and git's
     # stderr.
@@ -313,11 +318,20 @@ module TestReportKit
     def embedded_markdown
       return "" unless @markdown_content
 
-      # Matching the exact lowercase "</script>" is not enough: an HTML parser also
-      # ends the element on "</SCRIPT>", "</script >", "</script/>" and "</script"
-      # followed by a tab or newline. report.md embeds uncovered source lines
-      # verbatim, so this is reachable from ordinary repository content. Case is
-      # preserved in the output so the copied markdown still reads as written.
+      # The markdown sits in a <script type="text/plain">, and two things in it can
+      # end that element or keep it from ending:
+      #
+      # - "</script" in any case, followed by ">", "/", a space, a tab or a line
+      #   break, closes it and turns the rest of the report into live markup.
+      # - "<!--" switches the HTML tokenizer to its "escaped" script states, where
+      #   a later "<script" makes it skip the real closing tag -- the element then
+      #   runs on and swallows the dashboard's own script.
+      #
+      # report.md embeds uncovered source lines verbatim, so both are reachable
+      # from ordinary repository content. A backslash after the "<" defuses them;
+      # one that was already there gets a second, so the page can take exactly one
+      # away again (see the download handler in dashboard.html.erb) and the file
+      # the user saves is report.md byte for byte.
       #
       # script_safe_json is not usable here -- this block is text/plain, so a
       # \\u003c escape would appear literally in the markdown the user copies.
@@ -325,7 +339,7 @@ module TestReportKit
       # utf8() first: gsub raises ArgumentError on a string that is not valid
       # UTF-8, and that used to abort the whole report (no index.html, no
       # summary.json) over one stray byte in the markdown.
-      utf8(@markdown_content).gsub(%r{</script}i) { |m| "<\\#{m[1..]}" }
+      utf8(@markdown_content).gsub(EMBEDDED_MARKDOWN_BREAKOUT_RE) { "<\\#{Regexp.last_match(1)}" }
     end
 
     # JSON destined for a <script> block must not be able to close the element.

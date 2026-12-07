@@ -465,19 +465,13 @@ RSpec.describe TestReportKit::MarkdownExporter do
     # Inside a code span nothing in it is markup: no HTML, no links, no
     # @mentions or #123 references for GitHub to act on.
     context "with a hostile reason" do
-      # CommonMark: a code span opened by a run of N backticks is closed by the
-      # next run of exactly N. Returns [content, rest] for the span that opens
-      # at the start of `text`.
-      def read_code_span(text)
-        opener = text[/\A`+/]
-        closer = text.match(/(?<!`)#{opener}(?!`)/, opener.length)
-        [text[opener.length...closer.begin(0)], closer.post_match]
-      end
-
+      # Backticks in the reason become apostrophes, so the span is the text
+      # between the only two backticks on the line.
       {
         "backticks" => "bad ref `main` and ``more`` and ```ruby",
         "a leading and a trailing backtick" => "`main`",
         "only backticks" => "```",
+        "more backticks in a row than GitHub matches as a delimiter (80)" => "x #{'`' * 100} [link](https://example.com) @octocat",
         "pipes" => "a | b || c |",
         "HTML" => %(<details><summary>x</summary><img src=x onerror="alert(1)"></details><!-- ),
         "markdown" => "# heading **bold** [link](https://example.com) ![img](x) @octocat #123 ~~x~~",
@@ -485,11 +479,9 @@ RSpec.describe TestReportKit::MarkdownExporter do
       }.each do |label, hostile|
         it "keeps #{label} inside the code span", :aggregate_failures do
           line = notice_line(build_report(diff_unavailable_reason: hostile))
-          content, rest = read_code_span(line.delete_prefix("#{marker} — "))
 
-          expect(line).to start_with("#{marker} — `")
-          expect(content.strip).to eq(hostile.strip)
-          expect(rest).to eq("")
+          expect(line).to eq("#{marker} — `#{hostile.tr('`', "'").strip}`")
+          expect(line.count("`")).to eq(2)
         end
       end
 
@@ -497,7 +489,7 @@ RSpec.describe TestReportKit::MarkdownExporter do
         hostile = "fatal: bad revision\r\n\n## Overall\n| Line Coverage | 100% |\n```\n\e[31mred\e[0m\u2028next\u0000end"
         md = build_report(diff_unavailable_reason: hostile)
 
-        expect(notice_line(md)).to eq("#{marker} — ````fatal: bad revision ## Overall | Line Coverage | 100% | ``` [31mred [0m next end````")
+        expect(notice_line(md)).to eq("#{marker} — `fatal: bad revision ## Overall | Line Coverage | 100% | ''' [31mred [0m next end`")
         expect(md.scan(/^## Overall$/).size).to eq(1)
         expect(md.scan(/^\| Line Coverage/).size).to eq(1)
         expect(md.lines.grep(/\A {0,3}```/)).to be_empty
@@ -514,8 +506,9 @@ RSpec.describe TestReportKit::MarkdownExporter do
         line = notice_line(build_report(diff_unavailable_reason: "è`" * 50_000))
 
         expect(line).to be_valid_encoding
-        expect(line).to start_with("#{marker} — ``è`è`")
-        expect(line).to end_with("…``")
+        expect(line).to start_with("#{marker} — `è'è'")
+        expect(line).to end_with("…`")
+        expect(line.count("`")).to eq(2)
         expect(line.bytesize).to be <= limit + 60
       end
     end
@@ -528,7 +521,7 @@ RSpec.describe TestReportKit::MarkdownExporter do
 
       expect(md.bytesize).to be <= described_class::MAX_BYTES
       expect(md).to include("_Report truncated (")
-      expect(notice_line(md)).to start_with("#{marker} — ``x`y x`y").and end_with("…``")
+      expect(notice_line(md)).to start_with("#{marker} — `x'y x'y").and end_with("…`")
     end
   end
 

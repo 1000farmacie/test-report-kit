@@ -332,5 +332,20 @@ RSpec.describe TestReportKit::SummaryExporter do
       expect(summary["coverage_pct"]).to eq(78.5)
       expect(summary["diff_coverage_passed"]).to be(false)
     end
+
+    # JSON has no Infinity or NaN and JSON.generate raises on them. Unknown is
+    # not zero: they become null.
+    it "writes the summary even when a number is not finite", :aggregate_failures do
+      metrics[:slowest_tests].first[:duration] = Float::INFINITY
+      metrics[:risk_scores].first[:coverage_pct] = Float::NAN
+
+      expect { exporter.export }.not_to raise_error
+
+      summary = read_summary
+      expect(summary["slowest_tests"].first["duration"]).to be_nil
+      expect(summary["slowest_test_duration"]).to be_nil
+      expect(summary["top_risks"].first["coverage"]).to be_nil
+      expect(summary["coverage_pct"]).to eq(78.5)
+    end
   end
 end

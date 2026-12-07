@@ -733,7 +733,7 @@ RSpec.describe TestReportKit::Runner do
         RUBY
         write_project_file("spec/first_spec.rb", <<~RUBY)
           RSpec.describe "first" do
-            it("passes") { puts "marker-from-first-spec"; expect(1).to eq(1) }
+            it("passes") { puts "marker-from-first-spec"; warn "marker-on-stderr"; expect(1).to eq(1) }
           end
         RUBY
         write_project_file("spec/second_spec.rb", <<~RUBY)
@@ -752,7 +752,7 @@ RSpec.describe TestReportKit::Runner do
         expect(read_json(results_path).dig("summary", "example_count")).to eq(2)
 
         log = File.read(log_path, encoding: "UTF-8")
-        expect(log).to include("marker-from-first-spec")
+        expect(log).to include("marker-from-first-spec").and include("marker-on-stderr")
         expect(stdout).to include(log)
       end
 
@@ -790,6 +790,21 @@ RSpec.describe TestReportKit::Runner do
         expect(failure_backtrace("second fails on demand")).to contain_exactly(a_string_matching(%r{\A\./spec/second_spec\.rb:2:in }))
         expect(log).to match(%r{^\s*# \./spec/second_spec\.rb:2:in })
         expect(log).not_to match(/^\s*# -e:\d+/)
+      ensure
+        ENV.delete("FAIL_SECOND_SPEC")
+      end
+
+      # `config.backtrace_exclusion_patterns = [...]` in a host helper replaces the
+      # list the bootstrap added its pattern to before the helper was loaded.
+      it "keeps them out when the host replaces RSpec's exclusion patterns", :aggregate_failures do
+        ENV["FAIL_SECOND_SPEC"] = "1"
+        File.write(File.join(tmpdir, "spec/rails_helper.rb"), <<~RUBY, mode: "a")
+          RSpec.configure { |c| c.backtrace_exclusion_patterns = [%r{/lib/rspec/}, %r{/bin/rspec}, %r{/exe/rspec}] }
+        RUBY
+
+        capture_io { runner.send(:run_rspec, profiling: false, coverage: true) }
+
+        expect(failure_backtrace("second fails on demand")).to contain_exactly(a_string_matching(%r{\A\./spec/second_spec\.rb:2:in }))
       ensure
         ENV.delete("FAIL_SECOND_SPEC")
       end
@@ -978,6 +993,42 @@ RSpec.describe TestReportKit::Runner do
       sleep 0.15
 
       expect(sampler.stop).to be_nil
+    end
+
+    # VmHWM is the kernel's own high-water mark: it holds a peak that came and
+    # went between two samples, which the current RSS cannot.
+    context "reading /proc/<pid>/status" do
+      let(:sampler) { sampler_class.new(4242) }
+
+      def stub_status(content)
+        allow(File).to receive(:binread).with("/proc/4242/status").and_return(content.b)
+      end
+
+      it "prefers the high-water mark over the current RSS" do
+        stub_status("Name:\truby\nVmHWM:\t  512000 kB\nVmRSS:\t  102400 kB\n")
+
+        expect(sampler.send(:procfs_peak_kb)).to eq(512_000)
+      end
+
+      it "falls back to the current RSS on a kernel without VmHWM" do
+        stub_status("Name:\truby\nVmRSS:\t  102400 kB\n")
+
+        expect(sampler.send(:procfs_peak_kb)).to eq(102_400)
+      end
+
+      it "reads a process name that is not valid in any encoding" do
+        stub_status("Name:\tcaf\xE9\xFF\nVmHWM:\t  2048 kB\n")
+
+        expect(sampler.send(:procfs_peak_kb)).to eq(2048)
+      end
+
+      it "has nothing for a zombie (no Vm* lines) or a process that is gone", :aggregate_failures do
+        stub_status("Name:\truby\nState:\tZ (zombie)\n")
+        expect(sampler.send(:procfs_peak_kb)).to be_nil
+
+        allow(File).to receive(:binread).with("/proc/4242/status").and_raise(Errno::ENOENT)
+        expect(sampler.send(:procfs_peak_kb)).to be_nil
+      end
     end
 
     context "where /proc is not available (macOS, BSD)" do

@@ -68,6 +68,79 @@ load "tasks/test_report_kit.rake"
 | `test_report:generate` | Re-generate from existing JSON (no test run) |
 | `test_report:merge[pattern]` | Merge parallel CI artifacts and generate report |
 
+## Standalone command (no Rails boot)
+
+The rake tasks depend on `:environment`, so they boot the whole application first — including every initializer that connects to a database or Redis. The `test_report_kit` executable does the same work from a plain Ruby process:
+
+```bash
+bundle exec test_report_kit full        # same as rake test_report:full
+bundle exec test_report_kit coverage    # same as rake test_report:coverage
+bundle exec test_report_kit profile     # same as rake test_report:profile
+bundle exec test_report_kit generate    # same as rake test_report:generate
+bundle exec test_report_kit merge "artifacts/test-report-shard-*"   # same as rake "test_report:merge[...]"
+bundle exec test_report_kit --help
+bundle exec test_report_kit --version
+```
+
+- `full` / `coverage` / `profile` still run `bundle exec rspec` as a subprocess, so the application boots once (inside RSpec) instead of twice (rake, then RSpec). `TEST_REPORT_SPECS` and `TEST_ENV_NUMBER` work as before.
+- `generate` and `merge` only read and write files. They need the bundle installed, but no database, no Redis and no application config.
+- `merge` takes the same glob as the rake task (default `test-results-*`). Quote it, or let the shell expand it: several arguments are accepted, and one that names an existing directory is used as is, even if the name contains glob characters such as `[` or `{`. The default applies only when no argument is given — an empty one (`merge "$UNSET_VARIABLE"`) matches nothing and fails.
+- One figure changes: the "peak memory" stat is the memory of the process that launches RSpec, not of RSpec itself. Under rake that process is a booted Rails application; under `full` / `coverage` / `profile` it is a small plain Ruby process (about 20 MB), so the figure drops and no longer says anything about the test run.
+- The exit status is the one the rake task would give: RSpec's status for the run commands (or `1` when a `fail_on_*` gate fails), `1` for a usage or config error, and `1` when `merge` matches no directory. Errors go to stderr.
+
+### Configuration file
+
+Without Rails there is no initializer, so the command reads a plain Ruby file:
+
+1. `--config PATH` if given (a missing file is an error), otherwise
+2. `config/test_report_kit.rb`, otherwise
+3. `.test_report_kit.rb`, otherwise the defaults.
+
+Paths are relative to the directory the command runs in.
+
+```ruby
+# config/test_report_kit.rb
+TestReportKit.configure do |config|
+  config.project_name = "my_app"
+  config.github_url = "https://github.com/org/repo"
+end
+```
+
+A Rails initializer cannot be used for this: it is usually guarded by `return unless Rails.env.test?` (or `if Rails.env.test?`), and `Rails` is not defined in the standalone process. Keep the settings in `config/test_report_kit.rb` and have the initializer load that same file, so the rake tasks and the command share one source of truth:
+
+```ruby
+# config/initializers/test_report_kit.rb
+return unless Rails.env.test?
+
+load Rails.root.join("config/test_report_kit.rb")
+```
+
+### Report job without database services
+
+In the [CI integration](#ci-integration-sticky-pr-comment) below, the `report` job only merges JSON files. With the standalone command it needs Ruby and the bundle — no `services:` block, no `RAILS_ENV`, no application config files:
+
+```yaml
+  report:
+    needs: rspec
+    if: always()
+    runs-on: ubuntu-latest      # no mysql / postgres / redis services
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }   # diff coverage needs full history
+      - uses: ruby/setup-ruby@v1
+        with: { bundler-cache: true }
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          pattern: test-report-shard-*
+      - run: bundle exec test_report_kit merge "artifacts/test-report-shard-*"
+        env:
+          TEST_REPORT_PR_NUMBER: ${{ github.event.pull_request.number }}   # optional: PR-diff links in report.md
+      # ...upload tmp/test_report/ and post tmp/test_report/report.md as in the full example below
+```
+
+The shards can switch from `bundle exec rake test_report:full` to `bundle exec test_report_kit full` in the same way.
+
 ## Dashboard Tabs
 
 | Tab | Content |

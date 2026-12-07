@@ -6,9 +6,12 @@ require "set"
 require "fileutils"
 require "strscan"
 require_relative "git_info"
+require_relative "text"
 
 module TestReportKit
   class Generator
+    include Text
+
     TEMPLATE_DIR = File.expand_path("templates", __dir__)
 
     def initialize(metrics:, diff_coverage:, data_loader:, config: TestReportKit.configuration, markdown_content: nil)
@@ -374,14 +377,6 @@ module TestReportKit
 
     def h(text)
       ERB::Util.html_escape(utf8(text))
-    end
-
-    # Text of unknown provenance (source files, markdown, profiler output) as
-    # valid UTF-8: bytes are read as UTF-8, invalid sequences become U+FFFD.
-    def utf8(text)
-      string = text.to_s
-      string = string.dup.force_encoding(Encoding::UTF_8) unless string.encoding == Encoding::UTF_8
-      string.valid_encoding? ? string : string.scrub
     end
 
     # Absolute path of a repo-relative one. Both halves are read as UTF-8 first:

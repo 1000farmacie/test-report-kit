@@ -2,6 +2,7 @@
 
 require "open3"
 require "set"
+require_relative "text"
 
 module TestReportKit
   # Computes coverage for lines changed in the current branch against a base ref
@@ -14,6 +15,8 @@ module TestReportKit
   # than a "your coverage didn't drop vs main" gate. For the latter, persist
   # summary.json from main runs and compare client-side.
   class DiffCoverage
+    include Text
+
     HUNK_HEADER_RE = /^@@\s+-\d+(?:,\d+)?\s+\+(\d+)(?:,(\d+))?\s+@@/
     DIFF_FILE_RE   = /^diff --git a\/.+ b\/(.+)$/
     RUBY_APP_RE    = /\A(?:app|lib)\/.+\.rb\z/
@@ -384,15 +387,6 @@ module TestReportKit
              lines.find { |candidate| !candidate.match?(GIT_NOISE_LINE_RE) } ||
              lines.first
       line.to_s[0, GIT_ERROR_MAX_LENGTH]
-    end
-
-    # Open3 tags what it captures with the default external encoding — US-ASCII
-    # when no UTF-8 locale is set — and git emits source lines verbatim, so the
-    # first accented character would make every regexp match raise. Sources are
-    # UTF-8; anything that is not gets its invalid bytes replaced. `dup` because
-    # the input may be frozen or belong to the caller.
-    def utf8(text)
-      text.to_s.dup.force_encoding(Encoding::UTF_8).scrub
     end
   end
 end

@@ -1,7 +1,11 @@
 # frozen_string_literal: true
 
+require_relative "text"
+
 module TestReportKit
   class MetricsCalculator
+    include Text
+
     def initialize(simplecov_data:, rspec_data:, factory_prof_data:,
                    event_prof_data:, rspec_dissect_data:, git_churn_data:,
                    diff_coverage:, config: TestReportKit.configuration)
@@ -464,14 +468,6 @@ module TestReportKit
     # has a non-ASCII character, so the root is read as UTF-8 first.
     def project_root_prefix
       @project_root_prefix ||= %r{\A#{Regexp.escape(utf8(@config.project_root))}/?}
-    end
-
-    # Text of unknown provenance (paths from git, the working directory) as
-    # valid UTF-8: bytes are read as UTF-8, invalid sequences become U+FFFD.
-    def utf8(text)
-      string = text.to_s
-      string = string.dup.force_encoding(Encoding::UTF_8) unless string.encoding == Encoding::UTF_8
-      string.valid_encoding? ? string : string.scrub
     end
 
     def format_duration(seconds)

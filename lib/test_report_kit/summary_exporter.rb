@@ -4,9 +4,12 @@ require "json"
 require "fileutils"
 require "time"
 require_relative "git_info"
+require_relative "text"
 
 module TestReportKit
   class SummaryExporter
+    include Text
+
     def initialize(metrics:, diff_coverage:, config: TestReportKit.configuration)
       @metrics       = metrics
       @diff_coverage = diff_coverage
@@ -89,11 +92,6 @@ module TestReportKit
       when Array then value.map { |item| json_safe(item) }
       else value
       end
-    end
-
-    def utf8(text)
-      string = text.encoding == Encoding::UTF_8 ? text : text.dup.force_encoding(Encoding::UTF_8)
-      string.valid_encoding? ? string : string.scrub
     end
 
     def uncovered_files_summary

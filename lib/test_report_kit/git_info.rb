@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require "open3"
+require_relative "text"
 
 module TestReportKit
   # Branch and commit of the code under test, for the report header, summary.json
@@ -61,7 +62,7 @@ module TestReportKit
       private
 
       def env(name)
-        value = utf8(ENV.fetch(name, nil)).strip
+        value = Text.utf8(ENV.fetch(name, nil)).strip
         value.empty? ? nil : value
       end
 
@@ -80,19 +81,9 @@ module TestReportKit
       def run_git(dir, args)
         options = dir ? { chdir: dir } : {}
         stdout, _stderr, status = Open3.capture3("git", *args, **options)
-        status.success? ? utf8(stdout).strip : ""
+        status.success? ? Text.utf8(stdout).strip : ""
       rescue SystemCallError, IOError
         ""
-      end
-
-      # Process output and ENV values carry the locale's encoding, which is
-      # US-ASCII when no locale is set; a branch named `développement` would then
-      # raise Encoding::CompatibilityError as soon as it is interpolated into the
-      # report. Refs are UTF-8 in practice, so read the bytes as such.
-      def utf8(text)
-        string = text.to_s
-        string = string.dup.force_encoding(Encoding::UTF_8) unless string.encoding == Encoding::UTF_8
-        string.valid_encoding? ? string : string.scrub
       end
     end
   end

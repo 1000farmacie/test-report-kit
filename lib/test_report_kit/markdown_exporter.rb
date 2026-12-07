@@ -4,9 +4,12 @@ require "fileutils"
 require "time"
 require "digest"
 require_relative "git_info"
+require_relative "text"
 
 module TestReportKit
   class MarkdownExporter
+    include Text
+
     # GitHub PR/issue comment bodies are capped at 65,536 chars. Stay well below so
     # callers (e.g. CI workflows) can prepend headers / append download links without
     # blowing the limit.
@@ -128,16 +131,6 @@ module TestReportKit
     def fence_for(text)
       longest = text.scan(/`+/).map(&:length).max.to_i
       "`" * [3, longest + 1].max
-    end
-
-    # Text of unknown provenance (source lines, failure messages) as valid UTF-8:
-    # bytes are read as UTF-8 and invalid sequences become U+FFFD. Without this a
-    # single odd byte raises Encoding::CompatibilityError while the report is
-    # being assembled, or ArgumentError later when it is embedded in the HTML.
-    def utf8(text)
-      string = text.to_s
-      string = string.dup.force_encoding(Encoding::UTF_8) unless string.encoding == Encoding::UTF_8
-      string.valid_encoding? ? string : string.scrub
     end
 
     # Keeps at most `limit` bytes (plus an ellipsis) without splitting a character.

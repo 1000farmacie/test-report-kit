@@ -216,6 +216,9 @@ Key methods available in templates (via `generator.rb`):
 11. **A killed RSpec child has no exit status.** `Process::Status#exitstatus` is nil for a signaled process; the runner returns 128 + signal.
 12. **SimpleCov 1.x** lists never-loaded files under a separate `tracked_files` key (DataLoader adds them as uncovered) and renames `add_filter`/`add_group` to `skip`/`group`.
 13. **Detached HEAD in CI**: `git rev-parse --abbrev-ref HEAD` answers the literal `HEAD` on a pull-request checkout; `GitInfo` falls back to `GITHUB_HEAD_REF` / `GITHUB_REF_NAME`.
+14. **test-prof output differs by version.** FactoryProf `total_time` is `"MM:SS.mmm"` up to 1.6 and a number in 1.7, which also wraps the JSON in `{profiler, schema_version, data}` (`DataLoader.test_prof_payload` unwraps it). RSpecDissect prints two lists before 1.5 and one split list after (`DISSECT_SPLIT_RE` / `DISSECT_SECTION_RE` in `runner.rb`).
+15. **Shards can run under different checkout directories** (self-hosted vs hosted runners). `DataLoader#local_path` maps coverage keys and `tracked_files` from another root onto `project_root`; never compare absolute coverage paths without it.
+16. **The embedded `report.md` is escaped reversibly.** `Generator#embedded_markdown` puts a backslash after the `<` of `</script` and `<!--`; the download handler in `dashboard.html.erb` takes one away. Change both or neither.
 
 ## Parallel Support
 

@@ -182,6 +182,11 @@ The shards can switch from `bundle exec rake test_report:full` to `bundle exec t
 
 When the gem generates the SimpleCov setup (no `SimpleCov.start` in `.simplecov` or `spec/spec_helper.rb`), it loads that setup before RSpec reads `.rspec`, so coverage starts before the application boots and branch coverage is on. Branch coverage makes Ruby keep more data per file. If a CI shard runs out of memory — RSpec killed by `SIGKILL`, reported as exit code 137 — set `config.branch_coverage = false`.
 
+Two differences from SimpleCov's own report:
+
+- `# :nocov:` markers are not honoured. Lines between them count like any other line.
+- A file that no test loaded (SimpleCov 1.x lists it under `tracked_files`) counts as uncovered **lines**, but adds nothing to **branch** coverage: its branches are not known without loading it.
+
 A `rails_helper.rb` that starts SimpleCov itself should skip that when the gem is driving it:
 
 ```ruby
@@ -203,7 +208,7 @@ end
 | `TEST_REPORT_PR_NUMBER` | Pull request number, enables PR-diff links in `report.md` |
 | `TEST_REPORT_KIT_SIMPLECOV` | Set by the gem for the RSpec process when it drives SimpleCov (read it, do not set it) |
 
-A variable that is set but empty counts as not set.
+`TEST_REPORT_SPECS`, `TEST_REPORT_BRANCH`, `TEST_REPORT_SHA` and `TEST_REPORT_PR_NUMBER` count as not set when they are empty.
 
 ### What "diff coverage" means here
 

@@ -66,6 +66,27 @@ Upgrade notes — numbers that change without any change in your code:
 - **`git diff` settings in the user's git config** (`diff.noprefix`,
   `diff.mnemonicPrefix`, external diff tools) made every diff look empty.
 - **A `.resultset.json` that is not a JSON object** raised instead of being skipped.
+- **The RSpecDissect tables were empty on test-prof 1.5 and later**, which prints one
+  list ("setup of total / count, before / before let / lazy let") instead of two. Both
+  layouts are read.
+- **FactoryProf data was not read on test-prof 1.7**, which wraps its JSON in an
+  envelope (`profiler`, `schema_version`, `data`).
+- **Shards that ran under different checkout directories** (self-hosted and hosted
+  runners in one matrix) produced a merged coverage with every file twice, or with
+  files counted as never loaded although another shard had run them. Paths from another
+  root are mapped onto this project.
+- **Diff coverage counted unchanged lines** when the git config set
+  `diff.interHunkContext`.
+- **Churn was 0 for files with non-ASCII names** (git printed them quoted).
+- **Merged peak memory was 0 MB** when no node could sample it; it is `null`.
+- **"Hook time" on the Insights tab** showed only the `before` part while the percentage
+  next to it included `let`. It is the sum of both.
+- **A `<!--` in a changed source line** could stop the dashboard's script from running.
+  The markdown downloaded from the dashboard is now `report.md` byte for byte.
+- **A non-finite number** (`Infinity`, `NaN`) in the metrics aborted `summary.json`; it is
+  written as `null`.
+- **A host that assigns `config.backtrace_exclusion_patterns`** got the launcher's own
+  `-e:1` frames at the end of every failure backtrace.
 
 ### Changed
 - `summary.json`: `branch_coverage_pct` is `null` (not `0.0`) when no branch data was
@@ -78,6 +99,8 @@ Upgrade notes — numbers that change without any change in your code:
   prints ten deprecation warnings per run.
 - Over-tested detection maps a source file to its specs the same way the PR section does
   (`app/**` and `lib/**` only).
+- A warning says how many tracked files that no test loaded could not be read on this
+  machine (and are therefore left out of coverage).
 
 ### Removed
 - Two unreferenced screenshots from the repository root.

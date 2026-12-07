@@ -1,13 +1,17 @@
 <div class="cards">
-  <%# Diff Coverage card %>
-  <div class="card"<% if diff_cov && diff_cov.passed == false %> style="border-color: rgba(239, 68, 68, 0.3);"<% end %>>
-    <div class="card-glow" style="background: <%= diff_cov && diff_cov.passed == false ? 'var(--red)' : 'var(--green)' %>;"></div>
+  <%# Diff Coverage card. diff_gate is :pass, :fail or nil (no verdict: no diff, or no executable line changed). %>
+  <div class="card"<% if diff_gate == :fail %> style="border-color: rgba(239, 68, 68, 0.3);"<% end %>>
+    <div class="card-glow" style="background: <%= h(diff_gate_color) %>;"></div>
     <div class="card-label">Diff Coverage</div>
     <% if diff_cov -%>
     <div class="card-value" style="color: <%= coverage_color(diff_cov.diff_coverage_pct) %>;">
       <%= diff_cov.diff_coverage_pct ? "#{diff_cov.diff_coverage_pct}%" : "N/A" %>
     </div>
-    <div class="card-sub"><%= diff_cov.covered_changed_lines %>/<%= diff_cov.executable_changed_lines %> changed lines<% if diff_cov.passed == false %> &middot; below <%= diff_cov.threshold %>%<% end %></div>
+    <% if diff_cov.diff_coverage_pct -%>
+    <div class="card-sub"><%= diff_cov.covered_changed_lines %>/<%= diff_cov.executable_changed_lines %> changed lines<% if diff_gate == :fail %> &middot; below <%= diff_cov.threshold %>%<% end %></div>
+    <% else -%>
+    <div class="card-sub">no executable lines changed</div>
+    <% end -%>
     <% else -%>
     <div class="card-value" style="color: var(--text-muted);">N/A</div>
     <div class="card-sub">no diff available</div>
@@ -22,7 +26,7 @@
     <div class="card-value" style="color: <%= coverage_color(overall_coverage[:coverage_pct]) %>;">
       <%= overall_coverage[:coverage_pct] %>%
     </div>
-    <div class="card-sub">branch: <%= overall_coverage[:branch_coverage_pct] %>% &middot; threshold: <%= @config.coverage_threshold %>%</div>
+    <div class="card-sub">branch: <%= h(format_pct(overall_coverage[:branch_coverage_pct])) %> &middot; threshold: <%= @config.coverage_threshold %>%</div>
     <% else -%>
     <div class="card-value" style="color: var(--text-muted);">N/A</div>
     <div class="card-sub">no coverage data</div>
@@ -72,9 +76,9 @@
 <% ru = resource_usage -%>
 <% ep = event_prof_data -%>
 <% if ru || ep -%>
-<div style="display: flex; gap: 24px; margin-bottom: 24px; font-family: var(--mono); font-size: 12px; color: var(--text-muted); padding: 0 4px;">
-  <% if ru && ru["peak_memory_mb"] -%>
-  <span>peak memory <span style="color: var(--text-secondary); font-weight: 600;"><%= ru["peak_memory_mb"] %> MB</span></span>
+<div class="stats-bar" style="display: flex; gap: 24px; margin-bottom: 24px; font-family: var(--mono); font-size: 12px; color: var(--text-muted); padding: 0 4px;">
+  <% if ru -%>
+  <span title="Peak resident set size of the RSpec process. For merged parallel runs: the highest of all nodes.">rspec peak RSS <span style="color: var(--text-secondary); font-weight: 600;"><%= h(format_memory_mb(ru["peak_memory_mb"])) %></span></span>
   <% end -%>
   <% if ru && ru["cpu_user_seconds"] -%>
   <span>cpu <span style="color: var(--text-secondary); font-weight: 600;"><%= ru["cpu_user_seconds"] %>s</span> user / <span style="color: var(--text-secondary); font-weight: 600;"><%= ru["cpu_system_seconds"] %>s</span> sys</span>

@@ -3,6 +3,7 @@
 require "fileutils"
 require "time"
 require "digest"
+require_relative "git_info"
 
 module TestReportKit
   class MarkdownExporter
@@ -16,6 +17,10 @@ module TestReportKit
     MAX_FAILURES_IN_MARKDOWN = 10
     FAILURE_MESSAGE_BYTES = 500
 
+    # A fenced code block opens (and closes) on a line of three or more
+    # backticks indented by at most three spaces.
+    FENCE_RE = /\A {0,3}(`{3,})([^`\n]*)$/
+
     def initialize(metrics:, diff_coverage:, config: TestReportKit.configuration)
       @metrics       = metrics
       @diff_coverage = diff_coverage
@@ -25,7 +30,7 @@ module TestReportKit
     def export
       output_path = File.join(@config.output_dir, "report.md")
       FileUtils.mkdir_p(@config.output_dir)
-      File.write(output_path, build)
+      File.write(output_path, build, encoding: "UTF-8")
       output_path
     end
 
@@ -55,17 +60,97 @@ module TestReportKit
 
     private
 
+    # Guarantees, whatever the input: valid UTF-8, at most MAX_BYTES, cut on a
+    # line boundary, and the truncation notice outside any code block.
+    #
+    # A plain `byteslice(0, n)` satisfied none of these. It could stop in the
+    # middle of a multi-byte character, and the resulting invalid string made
+    # Generator#embedded_markdown raise -- no dashboard and no summary.json for
+    # the whole run. It also usually stopped inside the "Uncovered Changes"
+    # ```ruby block, so the notice rendered as a line of code.
     def truncate(body)
+      body = utf8(body)
       return body if body.bytesize <= MAX_BYTES
 
       notice = "\n\n---\n\n_Report truncated (#{body.bytesize} → #{MAX_BYTES} bytes). " \
                "See the full HTML report in the workflow artifact._\n"
-      keep = MAX_BYTES - notice.bytesize
-      body.byteslice(0, keep) + notice
+      kept = whole_lines(body, MAX_BYTES - notice.bytesize)
+
+      loop do
+        fence = open_fence(kept)
+        result = fence ? "#{kept}\n#{fence}#{notice}" : "#{kept}#{notice}"
+        return result if result.bytesize <= MAX_BYTES
+
+        # Closing the fence pushed it over the limit: give up one more line.
+        kept = drop_last_line(kept)
+      end
+    end
+
+    # The longest prefix of `text` that fits in `limit` bytes and ends at the end
+    # of a line (without its trailing newline).
+    def whole_lines(text, limit)
+      return text if text.bytesize <= limit
+
+      # byteslice may stop inside a character; scrub("") drops the stray bytes.
+      head = text.byteslice(0, [limit, 0].max).scrub("")
+      return head.chomp if head.end_with?("\n") || text.byteslice(head.bytesize, 1) == "\n"
+
+      # A single line longer than the limit: a mid-line cut beats an empty report.
+      head.include?("\n") ? drop_last_line(head) : head
+    end
+
+    def drop_last_line(text)
+      index = text.rindex("\n")
+      index ? text[0, index] : ""
+    end
+
+    # The fence a closing line must repeat if `text` ends inside a code block,
+    # nil otherwise. CommonMark: a block opened by N backticks is closed only by
+    # a bare line of at least N.
+    def open_fence(text)
+      open = nil
+      text.each_line do |line|
+        match = line.match(FENCE_RE)
+        next unless match
+
+        if open.nil?
+          open = match[1]
+        elsif match[1].length >= open.length && match[2].strip.empty?
+          open = nil
+        end
+      end
+      open
+    end
+
+    # A fence strictly longer than any backtick run in `text`, so content that
+    # itself contains ``` (a failure message quoting markdown) cannot end the
+    # block early.
+    def fence_for(text)
+      longest = text.scan(/`+/).map(&:length).max.to_i
+      "`" * [3, longest + 1].max
+    end
+
+    # Text of unknown provenance (source lines, failure messages) as valid UTF-8:
+    # bytes are read as UTF-8 and invalid sequences become U+FFFD. Without this a
+    # single odd byte raises Encoding::CompatibilityError while the report is
+    # being assembled, or ArgumentError later when it is embedded in the HTML.
+    def utf8(text)
+      string = text.to_s
+      string = string.dup.force_encoding(Encoding::UTF_8) unless string.encoding == Encoding::UTF_8
+      string.valid_encoding? ? string : string.scrub
+    end
+
+    # Keeps at most `limit` bytes (plus an ellipsis) without splitting a character.
+    def shorten(text, limit)
+      return text if text.bytesize <= limit
+
+      "#{text.byteslice(0, limit).scrub('')}…"
     end
 
     def header_section
-      "# Test Report: #{@config.resolved_project_name}\n\n" \
+      # utf8: without project_name the name is the directory's, and Dir.pwd is
+      # tagged ASCII-8BIT when no locale is set.
+      "# Test Report: #{utf8(@config.resolved_project_name)}\n\n" \
       "Generated: #{Time.now.iso8601}  \n" \
       "Branch: `#{branch}` | SHA: `#{sha}`"
     end
@@ -80,7 +165,9 @@ module TestReportKit
       lines << "|--------|-------|"
       if cov
         lines << "| Line Coverage | #{cov[:coverage_pct]}% (#{cov[:covered_lines]}/#{cov[:total_lines]}) |"
-        lines << "| Branch Coverage | #{cov[:branch_coverage_pct]}% |"
+        # nil = SimpleCov collected no branch data. Leave the row out rather than
+        # print a figure that reads as "nothing covered".
+        lines << "| Branch Coverage | #{cov[:branch_coverage_pct]}% |" if cov[:branch_coverage_pct]
       end
       if rspec
         lines << "| Tests | #{rspec[:example_count]} examples (#{rspec[:failure_count]} failures, #{rspec[:pending_count]} pending) |"
@@ -112,15 +199,15 @@ module TestReportKit
         marker = pr_related ? "🔴 " : ""
         related_tag = pr_related ? " — in PR-related file" : ""
 
-        lines << "### #{marker}#{md_link("`#{t[:file]}`", blob_url(path, line: line))}#{related_tag}"
-        lines << "**#{t[:description]}**"
+        lines << "### #{marker}#{md_link("`#{utf8(t[:file])}`", blob_url(path, line: line))}#{related_tag}"
+        lines << "**#{utf8(t[:description])}**"
         exc = t[:exception]
         if exc
-          msg = "#{exc[:class]}:\n#{exc[:message]}"
-          msg = "#{msg.byteslice(0, FAILURE_MESSAGE_BYTES)}…" if msg.bytesize > FAILURE_MESSAGE_BYTES
-          lines << "```"
+          msg = shorten("#{utf8(exc[:class])}:\n#{utf8(exc[:message])}", FAILURE_MESSAGE_BYTES)
+          fence = fence_for(msg)
+          lines << fence
           lines << msg
-          lines << "```"
+          lines << fence
         end
         lines << ""
       end
@@ -138,9 +225,7 @@ module TestReportKit
       lines << "| Metric | Value |"
       lines << "|--------|-------|"
       lines << "| Files changed | #{pr[:file_count]} |"
-      diff_pct = pr[:diff_coverage_pct] ? "#{pr[:diff_coverage_pct]}%" : "N/A"
-      gate = "(gate #{pr[:diff_coverage_threshold]}% — #{pr[:diff_coverage_passed] ? 'PASS' : 'FAIL'})"
-      lines << "| Diff Coverage | #{diff_pct} #{gate} |"
+      lines << "| Diff Coverage | #{diff_coverage_cell(pr)} |"
       if pr[:related_test_count] > 0
         lines << "| Related tests | #{pr[:related_test_count]} examples (#{pr[:related_passes]} passed, #{pr[:related_failures]} failed) |"
         lines << "| Related test time | #{pr[:related_total_test_time_formatted]} |"
@@ -153,7 +238,8 @@ module TestReportKit
         lines << "|------|---------------|-----------|"
         pr[:files].each do |f|
           pct = f[:not_loaded] ? "not loaded" : (f[:coverage_pct] ? "#{f[:coverage_pct]}%" : "N/A")
-          file_cell = md_link("`#{f[:path]}`", diff_url(f[:path]))
+          path = utf8(f[:path])
+          file_cell = md_link("`#{path}`", diff_url(path))
           lines << "| #{file_cell} | #{pct} | #{f[:uncovered]} |"
         end
       end
@@ -164,7 +250,7 @@ module TestReportKit
         lines << "| Test | Duration | Status |"
         lines << "|------|----------|--------|"
         pr[:related_slowest_tests].each do |t|
-          desc = t[:description].to_s[0..80]
+          desc = utf8(t[:description])[0..80]
           path, line = split_file_line(t[:file])
           test_cell = md_link(md_cell(desc), blob_url(path, line: line))
           lines << "| #{test_cell} | #{t[:duration]}s | #{t[:status]} |"
@@ -172,6 +258,21 @@ module TestReportKit
       end
 
       lines.join("\n")
+    end
+
+    # The gate has three outcomes, not two. `passed` is nil when the PR changes
+    # no executable line (comments, blank lines, files SimpleCov does not track):
+    # there is nothing to measure, so there is no verdict -- and `nil ? 'PASS' :
+    # 'FAIL'` used to print FAIL for exactly those harmless PRs.
+    def diff_coverage_cell(pr)
+      pct = pr[:diff_coverage_pct]
+      return "N/A (no executable lines changed)" if pct.nil?
+
+      case pr[:diff_coverage_passed]
+      when true  then "#{pct}% (gate #{pr[:diff_coverage_threshold]}% — PASS)"
+      when false then "#{pct}% (gate #{pr[:diff_coverage_threshold]}% — FAIL)"
+      else "#{pct}%"
+      end
     end
 
     def diff_coverage_section
@@ -183,7 +284,7 @@ module TestReportKit
       lines = ["## Uncovered Changes\n"]
       relevant.each do |f|
         status = f.not_loaded ? "NOT LOADED BY TESTS" : "#{f.diff_coverage_pct}%"
-        lines << "### `#{f.path}` — #{status}\n"
+        lines << "### `#{utf8(f.path)}` — #{status}\n"
 
         if f.not_loaded
           lines << "> This file was never loaded during the test suite. All #{f.uncovered_lines.size} changed lines are uncovered.\n"
@@ -195,7 +296,7 @@ module TestReportKit
         f.uncovered_content.each do |entry|
           next if entry[:type] == :gap
           prefix = entry[:type] == :uncovered ? "- " : "  "
-          lines << "#{prefix}#{entry[:line]}: #{entry[:content]}"
+          lines << "#{prefix}#{entry[:line]}: #{utf8(entry[:content])}"
         end
         lines << "```"
       end
@@ -208,7 +309,7 @@ module TestReportKit
       if @diff_coverage&.passed == false
         items << "- [ ] **Diff coverage below threshold** (#{@diff_coverage.diff_coverage_pct}% < #{@diff_coverage.threshold}%)"
         @diff_coverage.files.select { |f| f.uncovered_lines.any? }.each do |f|
-          items << "  - `#{f.path}`: #{f.uncovered_lines.size} uncovered lines"
+          items << "  - `#{utf8(f.path)}`: #{f.uncovered_lines.size} uncovered lines"
         end
       end
 
@@ -222,15 +323,15 @@ module TestReportKit
     end
 
     def branch
-      ENV.fetch("TEST_REPORT_BRANCH", `git rev-parse --abbrev-ref HEAD 2>/dev/null`.strip)
+      GitInfo.branch
     end
 
     def sha
-      ENV.fetch("TEST_REPORT_SHA", `git rev-parse --short HEAD 2>/dev/null`.strip)
+      GitInfo.sha
     end
 
     def github_base
-      @github_base ||= @config.github_url.to_s.chomp("/") # tolerate a trailing slash
+      @github_base ||= @config.github_url.to_s.strip.sub(%r{/+\z}, "") # tolerate trailing slashes
     end
 
     # Blob URL for a repo-relative path at the tested commit, optionally pinned
@@ -261,7 +362,7 @@ module TestReportKit
     # others (slowest) — strip it so the blob path resolves cleanly.
     #   "./spec/foo_spec.rb:10" => ["spec/foo_spec.rb", "10"]
     def split_file_line(ref)
-      raw = ref.to_s.sub(%r{\A\./}, "")
+      raw = utf8(ref).sub(%r{\A\./}, "")
       (m = raw.match(/\A(.+):(\d+)\z/)) ? [m[1], m[2]] : [raw, nil]
     end
 

@@ -5,6 +5,7 @@ require "json"
 require "set"
 require "fileutils"
 require "strscan"
+require_relative "git_info"
 
 module TestReportKit
   class Generator
@@ -22,21 +23,26 @@ module TestReportKit
       html = render_template("dashboard")
       output_path = File.join(@config.output_dir, "index.html")
       FileUtils.mkdir_p(@config.output_dir)
-      File.write(output_path, html)
+      File.write(output_path, html, encoding: "UTF-8")
       output_path
     end
 
     private
 
+    # Templates are read as UTF-8 explicitly. ERB compiles its source in the
+    # encoding of the template string, and File.read without an encoding returns
+    # the locale's -- US-ASCII when LANG is unset, as in many CI containers and
+    # cron jobs -- which made every template with a "—" or "·" a SyntaxError
+    # ("invalid multibyte char (US-ASCII)").
     def render_template(name)
       path = File.join(TEMPLATE_DIR, "#{name}.html.erb")
-      template = File.read(path)
+      template = File.read(path, encoding: "UTF-8")
       ERB.new(template, trim_mode: "-").result(binding)
     end
 
     def render_partial(name)
       path = File.join(TEMPLATE_DIR, "_#{name}.html.erb")
-      template = File.read(path)
+      template = File.read(path, encoding: "UTF-8")
       ERB.new(template, trim_mode: "-").result(binding)
     end
 
@@ -51,11 +57,19 @@ module TestReportKit
     end
 
     def branch
-      ENV.fetch("TEST_REPORT_BRANCH", `git rev-parse --abbrev-ref HEAD 2>/dev/null`.strip)
+      GitInfo.branch
     end
 
+    # The commit links point at. Deliberately not shortened here: cutting git's
+    # own abbreviation (longer than 7 characters in a large repository) can make
+    # it ambiguous, and GitHub then answers 404.
     def sha
-      ENV.fetch("TEST_REPORT_SHA", `git rev-parse --short HEAD 2>/dev/null`.strip)[0..6]
+      GitInfo.sha
+    end
+
+    # For the header only.
+    def short_sha
+      GitInfo.short_sha
     end
 
     def overall_coverage
@@ -88,10 +102,9 @@ module TestReportKit
 
     def build_test_source(file_path, line_number, max_lines: 30)
       path = file_path.to_s.sub(%r{^\./}, "")
-      abs_path = File.join(@config.project_root, path)
-      return nil unless File.exist?(abs_path)
+      all_lines = read_source_lines(project_path(path))
+      return nil unless all_lines
 
-      all_lines = File.readlines(abs_path, chomp: true)
       start = [line_number.to_i - 1, 0].max
       first_line = all_lines[start]
       return nil unless first_line
@@ -123,6 +136,25 @@ module TestReportKit
       @diff_coverage
     end
 
+    # The verdict of the diff coverage gate: :pass, :fail, or nil when there is
+    # none -- no diff at all, or a diff that changes no executable line (`passed`
+    # is nil then). Templates must branch on this, never on the truthiness of
+    # `passed`: nil is "not applicable", not a failure and not a success.
+    def diff_gate
+      case @diff_coverage&.passed
+      when true then :pass
+      when false then :fail
+      end
+    end
+
+    def diff_gate_color
+      case diff_gate
+      when :pass then "var(--green)"
+      when :fail then "var(--red)"
+      else "var(--text-muted)"
+      end
+    end
+
     # ── PR scope helpers (used by dashboard's PR-only filter) ──
     #
     # When diff coverage is available, has_pr? is true and the dashboard
@@ -131,7 +163,7 @@ module TestReportKit
     # (or, for spec-file rows, whose source equivalent is in the PR).
 
     def pr_files_set
-      @pr_files_set ||= @diff_coverage ? Set.new(@diff_coverage.files.map(&:path)) : nil
+      @pr_files_set ||= @diff_coverage ? Set.new(@diff_coverage.files.map { |f| utf8(f.path) }) : nil
     end
 
     def pr_spec_files_set
@@ -203,10 +235,31 @@ module TestReportKit
 
     GH_ICON_SVG = '<svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" style="vertical-align: -2px;"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>'
 
+    # github_url without trailing slashes; "" when not configured.
+    def github_base
+      @github_base ||= @config.github_url.to_s.strip.sub(%r{/+\z}, "")
+    end
+
+    # A link needs both the repository URL and a commit to pin it to.
+    def github_links?
+      !github_base.empty? && !sha.empty?
+    end
+
+    # Blob URL for a repo-relative path at the tested commit, optionally pinned to
+    # a line. nil when a link cannot be built (no github_url, unknown commit), so
+    # callers render plain text. Same rules as MarkdownExporter#blob_url: every
+    # GitHub link in the dashboard goes through here.
+    def blob_url(path, line: nil)
+      return nil unless github_links?
+
+      url = "#{github_base}/blob/#{sha}/#{utf8(path).sub(%r{\A\./}, '')}"
+      line ? "#{url}#L#{line}" : url
+    end
+
     def gh_link(path, line: nil)
-      return "" unless @config.github_url
-      url = "#{@config.github_url}/blob/#{sha}/#{path}"
-      url += "#L#{line}" if line
+      url = blob_url(path, line: line)
+      return "" unless url
+
       %( <a href="#{h(url)}" target="_blank" rel="noopener" title="Open on GitHub" class="gh-icon">#{GH_ICON_SVG}</a>)
     end
 
@@ -227,7 +280,8 @@ module TestReportKit
     end
 
     def resource_usage
-      @data_loader.respond_to?(:resource_usage_data) ? @data_loader.resource_usage_data : nil
+      data = @data_loader.respond_to?(:resource_usage_data) ? @data_loader.resource_usage_data : nil
+      data.is_a?(Hash) ? data : nil
     end
 
     def parallel_info
@@ -249,7 +303,11 @@ module TestReportKit
       #
       # script_safe_json is not usable here -- this block is text/plain, so a
       # \\u003c escape would appear literally in the markdown the user copies.
-      @markdown_content.gsub(%r{</script}i) { |m| "<\\#{m[1..]}" }
+      #
+      # utf8() first: gsub raises ArgumentError on a string that is not valid
+      # UTF-8, and that used to abort the whole report (no index.html, no
+      # summary.json) over one stray byte in the markdown.
+      utf8(@markdown_content).gsub(%r{</script}i) { |m| "<\\#{m[1..]}" }
     end
 
     # JSON destined for a <script> block must not be able to close the element.
@@ -261,8 +319,28 @@ module TestReportKit
     #
     # Escaping `<` and `>` as \\u003c / \\u003e keeps the payload valid JSON that
     # JSON.parse returns byte-identical, so no consumer needs to change.
+    #
+    # to_json raises on a string that is not valid UTF-8, and one such string
+    # would cost the whole dashboard. Sanitising is a second pass taken only then:
+    # the coverage payload holds every line of every uncovered file, and walking
+    # it on every run would double the time spent here.
     def script_safe_json(value)
-      value.to_json.gsub("<", '\\u003c').gsub(">", '\\u003e')
+      json = begin
+        value.to_json
+      rescue JSON::GeneratorError, EncodingError
+        json_safe(value).to_json
+      end
+      json.gsub("<", '\\u003c').gsub(">", '\\u003e')
+    end
+
+    # `value` with every string -- hash keys included -- as valid UTF-8.
+    def json_safe(value)
+      case value
+      when String, Symbol then utf8(value)
+      when Hash then value.to_h { |key, item| [json_safe(key), json_safe(item)] }
+      when Array then value.map { |item| json_safe(item) }
+      else value
+      end
     end
 
     def format_duration_val(seconds)
@@ -282,13 +360,55 @@ module TestReportKit
       n.to_s.reverse.gsub(/(\d{3})(?=\d)/, '\\1,').reverse
     end
 
+    # nil means "not collected" (e.g. branch coverage when SimpleCov ran without
+    # it), which is not the same as 0%.
+    def format_pct(value)
+      value.is_a?(Numeric) ? "#{value}%" : "—"
+    end
+
+    # Peak RSS in MB; "—" when it could not be measured. A process cannot have a
+    # peak of 0 MB, so non-positive values are treated as "not measured" too.
+    def format_memory_mb(value)
+      value.is_a?(Numeric) && value.positive? ? "#{value} MB" : "—"
+    end
+
     def h(text)
-      ERB::Util.html_escape(text.to_s)
+      ERB::Util.html_escape(utf8(text))
+    end
+
+    # Text of unknown provenance (source files, markdown, profiler output) as
+    # valid UTF-8: bytes are read as UTF-8, invalid sequences become U+FFFD.
+    def utf8(text)
+      string = text.to_s
+      string = string.dup.force_encoding(Encoding::UTF_8) unless string.encoding == Encoding::UTF_8
+      string.valid_encoding? ? string : string.scrub
+    end
+
+    # Absolute path of a repo-relative one. Both halves are read as UTF-8 first:
+    # project_root defaults to Dir.pwd, which is tagged ASCII-8BIT when no locale
+    # is set, and File.join raises Encoding::CompatibilityError when that and a
+    # UTF-8 relative path each contain a non-ASCII character.
+    def project_path(relative_path)
+      File.join(utf8(@config.project_root), utf8(relative_path))
+    end
+
+    # Lines of a source file, without line endings, as valid UTF-8; nil when the
+    # path is not a readable file. The encoding is explicit because the default
+    # follows the locale (US-ASCII when LANG is unset), and the result is
+    # scrubbed because repositories do contain Latin-1 and binary-ish files --
+    # one invalid byte would otherwise raise in the highlighter or in to_json.
+    def read_source_lines(abs_path)
+      return nil unless File.file?(abs_path)
+
+      utf8(File.read(abs_path, encoding: "UTF-8")).lines(chomp: true)
+    rescue SystemCallError, IOError
+      nil
     end
 
     def highlight_ruby(code)
       return "" if code.nil? || code.empty?
 
+      code = utf8(code)
       result = +""
       scanner = StringScanner.new(code)
       until scanner.eos?
@@ -313,10 +433,9 @@ module TestReportKit
       lines_array = resolve_simplecov_lines(relative_path)
       return nil unless lines_array
 
-      source_path = File.join(@config.project_root, relative_path)
-      return nil unless File.exist?(source_path)
+      source_lines = read_source_lines(project_path(relative_path))
+      return nil unless source_lines
 
-      source_lines = File.readlines(source_path, chomp: true)
       source_lines.each_with_index.map do |content, idx|
         { line: idx + 1, executed: lines_array[idx], content: content }
       end
@@ -341,20 +460,20 @@ module TestReportKit
         line_data = resolve_simplecov_lines(f[:path])
         next unless line_data
 
-        source_path = File.join(@config.project_root, f[:path])
-        next unless File.exist?(source_path)
+        source_lines = read_source_lines(project_path(f[:path]))
+        next unless source_lines
 
-        result[f[:path]] = {
-          lines: File.readlines(source_path, chomp: true),
-          cov: line_data
-        }
+        result[f[:path]] = { lines: source_lines, cov: line_data }
       end
 
       script_safe_json(result)
     end
 
     def coverage_config_json
-      script_safe_json({ github_url: @config.github_url, sha: sha })
+      # github_url is nil unless a link can actually be built, so the viewer's
+      # `if (covConfig.github_url)` check covers both a missing URL and an
+      # unknown commit.
+      script_safe_json({ github_url: (github_base if github_links?), sha: sha })
     end
 
     def all_passing?
@@ -368,8 +487,7 @@ module TestReportKit
       simplecov = @data_loader.simplecov_data
       return nil unless simplecov
 
-      abs_path = File.join(@config.project_root, relative_path)
-      cov_data = simplecov[abs_path]
+      cov_data = simplecov[project_path(relative_path)]
 
       unless cov_data
         simplecov.each do |path, data|

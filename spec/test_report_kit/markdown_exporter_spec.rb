@@ -3,8 +3,10 @@
 require "spec_helper"
 require "test_report_kit/diff_coverage"
 require "test_report_kit/markdown_exporter"
+require "test_report_kit/git_info"
 require "tmpdir"
 require "fileutils"
+require "digest"
 
 RSpec.describe TestReportKit::MarkdownExporter do
   let(:tmpdir) { Dir.mktmpdir }
@@ -77,6 +79,24 @@ RSpec.describe TestReportKit::MarkdownExporter do
 
   after { FileUtils.rm_rf(tmpdir) }
 
+  # Explicit encoding: with no locale (LANG unset) Ruby reads files as US-ASCII,
+  # and comparing that against a UTF-8 literal such as "—" raises.
+  def read_report
+    File.read(File.join(tmpdir, "report.md"), encoding: "UTF-8")
+  end
+
+  # Runs the block with the given variables set (nil = unset) and git's memoised
+  # answers cleared, restoring both afterwards.
+  def with_env(vars)
+    saved = vars.to_h { |key, _| [key, ENV.fetch(key, nil)] }
+    vars.each { |key, value| value.nil? ? ENV.delete(key) : ENV[key] = value }
+    TestReportKit::GitInfo.reset!
+    yield
+  ensure
+    saved.each { |key, value| value.nil? ? ENV.delete(key) : ENV[key] = value }
+    TestReportKit::GitInfo.reset!
+  end
+
   describe "#export" do
     it "creates report.md" do
       path = exporter.export
@@ -86,7 +106,7 @@ RSpec.describe TestReportKit::MarkdownExporter do
 
     it "includes overall stats" do
       exporter.export
-      md = File.read(File.join(tmpdir, "report.md"))
+      md = read_report
       expect(md).to include("## Overall")
       expect(md).to include("70.0%")
       expect(md).to include("50 examples")
@@ -94,7 +114,7 @@ RSpec.describe TestReportKit::MarkdownExporter do
 
     it "includes a 'This PR' section with file count, diff coverage, and related tests" do
       exporter.export
-      md = File.read(File.join(tmpdir, "report.md"))
+      md = read_report
       expect(md).to include("## This PR")
       expect(md).to include("Files changed | 1")
       expect(md).to include("62.5%")
@@ -103,14 +123,14 @@ RSpec.describe TestReportKit::MarkdownExporter do
 
     it "lists files changed in the PR" do
       exporter.export
-      md = File.read(File.join(tmpdir, "report.md"))
+      md = read_report
       expect(md).to include("### Files changed")
       expect(md).to include("`app/services/cart.rb`")
     end
 
     it "lists slowest related tests when present" do
       exporter.export
-      md = File.read(File.join(tmpdir, "report.md"))
+      md = read_report
       expect(md).to include("### Slowest related tests")
       expect(md).to include("Cart#optimize handles empty")
     end
@@ -130,7 +150,7 @@ RSpec.describe TestReportKit::MarkdownExporter do
 
       it "links each section to GitHub", :aggregate_failures do
         exporter.export
-        md = File.read(File.join(tmpdir, "report.md"))
+        md = read_report
 
         # Files changed -> per-file diff anchor on the PR "Files changed" tab.
         diff_anchor = Digest::SHA256.hexdigest("app/services/cart.rb")
@@ -154,7 +174,7 @@ RSpec.describe TestReportKit::MarkdownExporter do
 
         it "links the failing-test header to the line, stripping the ./ prefix", :aggregate_failures do
           exporter.export
-          md = File.read(File.join(tmpdir, "report.md"))
+          md = read_report
 
           expect(md).to include("[`./spec/services/cart_spec.rb:42`](https://github.com/acme/widgets/blob/deadbee/spec/services/cart_spec.rb#L42)")
           expect(md).not_to include("/blob/deadbee/./spec")
@@ -176,7 +196,7 @@ RSpec.describe TestReportKit::MarkdownExporter do
 
       it "falls back to a blob link for files changed, no double slash", :aggregate_failures do
         exporter.export
-        md = File.read(File.join(tmpdir, "report.md"))
+        md = read_report
 
         expect(md).to include("[`app/services/cart.rb`](https://github.com/acme/widgets/blob/deadbee/app/services/cart.rb)")
         expect(md).not_to include("/pull/")
@@ -195,14 +215,14 @@ RSpec.describe TestReportKit::MarkdownExporter do
 
       it "escapes | [ ] so the table and link stay intact" do
         exporter.export
-        md = File.read(File.join(tmpdir, "report.md"))
+        md = read_report
         expect(md).to include('renders \[admin\] \| when piped')
       end
     end
 
     it "includes uncovered changes (diff coverage code excerpts)" do
       exporter.export
-      md = File.read(File.join(tmpdir, "report.md"))
+      md = read_report
       expect(md).to include("## Uncovered Changes")
       expect(md).to include("cart.rb")
       expect(md).to include("raise 'error'")
@@ -210,7 +230,7 @@ RSpec.describe TestReportKit::MarkdownExporter do
 
     it "includes action items focused on the PR" do
       exporter.export
-      md = File.read(File.join(tmpdir, "report.md"))
+      md = read_report
       expect(md).to include("## Action Items")
       expect(md).to include("Diff coverage below threshold")
       # Global insights (high_risk, untested_hot_paths) are no longer in the comment
@@ -220,7 +240,7 @@ RSpec.describe TestReportKit::MarkdownExporter do
 
     it "no longer lists global low-coverage files (kept in HTML report only)" do
       exporter.export
-      md = File.read(File.join(tmpdir, "report.md"))
+      md = read_report
       expect(md).not_to include("Below 80%")
       # The 90% file is not under any section
       expect(md).not_to include("| `app/models/order.rb`")
@@ -232,7 +252,7 @@ RSpec.describe TestReportKit::MarkdownExporter do
 
       it "still produces overall metrics, no PR section" do
         exporter.export
-        md = File.read(File.join(tmpdir, "report.md"))
+        md = read_report
         expect(md).to include("## Overall")
         expect(md).not_to include("## This PR")
       end
@@ -273,7 +293,7 @@ RSpec.describe TestReportKit::MarkdownExporter do
 
       it "emits a Failing Tests section with each failure", :aggregate_failures do
         exporter.export
-        md = File.read(File.join(tmpdir, "report.md"))
+        md = read_report
 
         expect(md).to include("## Failing Tests")
         expect(md).to include("2 tests failing in this run.")
@@ -285,7 +305,7 @@ RSpec.describe TestReportKit::MarkdownExporter do
 
       it "marks PR-related failures with 🔴 and a tag", :aggregate_failures do
         exporter.export
-        md = File.read(File.join(tmpdir, "report.md"))
+        md = read_report
 
         expect(md).to include("### 🔴 `./spec/services/cart_spec.rb:42` — in PR-related file")
         expect(md).to include("### `./spec/helpers/weird_helper_spec.rb:7`")
@@ -309,7 +329,7 @@ RSpec.describe TestReportKit::MarkdownExporter do
 
         it "caps the rendered list and shows a remainder footer", :aggregate_failures do
           exporter.export
-          md = File.read(File.join(tmpdir, "report.md"))
+          md = read_report
 
           expect(md).to include("15 tests failing in this run.")
           expect(md).to include("spec number 1")
@@ -325,8 +345,397 @@ RSpec.describe TestReportKit::MarkdownExporter do
 
       it "omits the Failing Tests section entirely" do
         exporter.export
-        md = File.read(File.join(tmpdir, "report.md"))
+        md = read_report
         expect(md).not_to include("## Failing Tests")
+      end
+    end
+  end
+
+  describe "diff coverage gate" do
+    def gate_row(markdown)
+      markdown.lines.find { |line| line.start_with?("| Diff Coverage |") }.to_s.strip
+    end
+
+    it "prints PASS / FAIL only when there is a verdict", :aggregate_failures do
+      expect(gate_row(exporter.build)).to eq("| Diff Coverage | 62.5% (gate 90% — FAIL) |")
+
+      passing = described_class.new(
+        metrics: metrics.merge(pr_metrics: metrics[:pr_metrics].merge(diff_coverage_pct: 95.0, diff_coverage_passed: true)),
+        diff_coverage: nil, config: config
+      )
+      expect(gate_row(passing.build)).to eq("| Diff Coverage | 95.0% (gate 90% — PASS) |")
+    end
+
+    # A PR that touches only comments, blank lines or non-tracked files has no
+    # executable changed line: pct and passed are both nil. nil is "no verdict",
+    # not a failure.
+    context "when the PR changes no executable lines" do
+      let(:metrics) do
+        super().merge(pr_metrics: super()[:pr_metrics].merge(
+          diff_coverage_pct: nil, diff_coverage_passed: nil,
+          files: [{ path: "app/services/cart.rb", coverage_pct: nil, uncovered: 0, not_loaded: false }]
+        ))
+      end
+
+      let(:diff_coverage) do
+        TestReportKit::DiffCoverage::Result.new(
+          base_branch: "main", base_sha: "abc", head_sha: "def",
+          total_changed_lines: 3, executable_changed_lines: 0,
+          covered_changed_lines: 0, uncovered_changed_lines: 0,
+          diff_coverage_pct: nil, threshold: 90, passed: nil,
+          files: [
+            TestReportKit::DiffCoverage::FileCoverage.new(
+              path: "app/services/cart.rb", changed_lines: [1, 2, 3],
+              covered_lines: [], uncovered_lines: [], non_executable_lines: [1, 2, 3],
+              diff_coverage_pct: nil, not_loaded: false, uncovered_content: []
+            )
+          ]
+        )
+      end
+
+      it "renders not applicable, never FAIL", :aggregate_failures do
+        md = exporter.build
+
+        expect(gate_row(md)).to eq("| Diff Coverage | N/A (no executable lines changed) |")
+        expect(md).not_to include("FAIL")
+        expect(md).not_to include("PASS")
+      end
+
+      it "raises no action item and no uncovered-changes section", :aggregate_failures do
+        md = exporter.build
+
+        expect(md).not_to include("## Action Items")
+        expect(md).not_to include("Diff coverage below threshold")
+        expect(md).not_to include("## Uncovered Changes")
+      end
+    end
+  end
+
+  describe "branch and sha in the header" do
+    let(:header) { exporter.build.lines.find { |line| line.start_with?("Branch:") }.to_s.strip }
+
+    it "uses TEST_REPORT_BRANCH and TEST_REPORT_SHA when given" do
+      with_env("TEST_REPORT_BRANCH" => "feature/login", "TEST_REPORT_SHA" => "deadbee") do
+        expect(header).to eq("Branch: `feature/login` | SHA: `deadbee`")
+      end
+    end
+
+    # CI checks out a pull request as a detached merge commit, for which
+    # `git rev-parse --abbrev-ref HEAD` answers "HEAD".
+    it "names the PR branch instead of HEAD on a detached checkout" do
+      allow(Open3).to receive(:capture3).and_return(["HEAD\n", "", instance_double(Process::Status, success?: true)])
+
+      with_env("TEST_REPORT_BRANCH" => nil, "TEST_REPORT_SHA" => "deadbee",
+               "GITHUB_HEAD_REF" => "feature/login", "GITHUB_REF_NAME" => "42/merge") do
+        expect(header).to eq("Branch: `feature/login` | SHA: `deadbee`")
+      end
+    end
+
+    it "does not let an empty TEST_REPORT_BRANCH blank the branch" do
+      allow(Open3).to receive(:capture3).and_return(["main\n", "", instance_double(Process::Status, success?: true)])
+
+      with_env("TEST_REPORT_BRANCH" => "", "TEST_REPORT_SHA" => "deadbee") do
+        expect(header).to eq("Branch: `main` | SHA: `deadbee`")
+      end
+    end
+  end
+
+  describe "branch coverage row" do
+    it "prints the percentage when branch coverage was collected" do
+      expect(exporter.build).to include("| Branch Coverage | 55.0% |")
+    end
+
+    context "when no branch data was collected" do
+      let(:metrics) { super().merge(overall_coverage: super()[:overall_coverage].merge(branch_coverage_pct: nil)) }
+
+      it "omits the row instead of printing an empty or 0.0% figure", :aggregate_failures do
+        md = exporter.build
+
+        expect(md).to include("| Line Coverage | 70.0% (70/100) |")
+        expect(md).not_to include("Branch Coverage")
+        expect(md).not_to include("| % |")
+      end
+    end
+  end
+
+  describe "truncation" do
+    let(:max_bytes) { described_class::MAX_BYTES }
+    let(:notice_marker) { "_Report truncated (" }
+
+    # ~3000 uncovered lines of accented source. Every line is the same width, so
+    # the byte offset of the cut moves by exactly one byte per extra character in
+    # the project name -- sweeping 0..70 lands the cut on every byte of a
+    # multi-byte character and on both sides of a line break.
+    def big_diff_coverage(line_count: 3000)
+      content = (1..line_count).map do |n|
+        { type: :uncovered, line: n, content: format("    puts 'riga %04d: àèìòù perché così'", n) }
+      end
+
+      TestReportKit::DiffCoverage::Result.new(
+        base_branch: "main", base_sha: "abc", head_sha: "def",
+        total_changed_lines: line_count, executable_changed_lines: line_count,
+        covered_changed_lines: 0, uncovered_changed_lines: line_count,
+        diff_coverage_pct: 0.0, threshold: 90, passed: false,
+        files: [
+          TestReportKit::DiffCoverage::FileCoverage.new(
+            path: "app/services/cart.rb", changed_lines: (1..line_count).to_a,
+            covered_lines: [], uncovered_lines: (1..line_count).to_a, non_executable_lines: [],
+            diff_coverage_pct: 0.0, not_loaded: false, uncovered_content: content
+          )
+        ]
+      )
+    end
+
+    def build_with_project_name(name, diff)
+      TestReportKit.configure do |c|
+        c.output_dir = tmpdir
+        c.project_name = name
+      end
+      described_class.new(metrics: metrics.merge(pr_metrics: nil), diff_coverage: diff, config: TestReportKit.configuration).build
+    end
+
+    # CommonMark: a fence opened by N backticks is closed by a line of >= N.
+    def open_fence?(markdown)
+      open = nil
+      markdown.each_line do |line|
+        match = line.match(/\A {0,3}(`{3,})([^`]*)$/)
+        next unless match
+
+        if open.nil?
+          open = match[1].length
+        elsif match[1].length >= open && match[2].strip.empty?
+          open = nil
+        end
+      end
+      !open.nil?
+    end
+
+    it "leaves a report under the limit untouched" do
+      expect(exporter.build).not_to include(notice_marker)
+    end
+
+    it "never cuts a multi-byte character, whatever byte the limit falls on", :aggregate_failures do
+      diff = big_diff_coverage
+
+      (0..70).each do |padding|
+        md = build_with_project_name("p#{'x' * padding}", diff)
+
+        expect(md.encoding).to eq(Encoding::UTF_8)
+        expect(md).to be_valid_encoding, "invalid UTF-8 with #{padding} bytes of padding"
+        expect(md.bytesize).to be <= max_bytes
+        expect(md).to include(notice_marker)
+      end
+    end
+
+    it "cuts at a line boundary and closes the open code fence before the notice", :aggregate_failures do
+      diff = big_diff_coverage
+
+      (0..70).step(7).each do |padding|
+        md = build_with_project_name("p#{'x' * padding}", diff)
+        body, _, notice = md.rpartition("\n\n---\n\n")
+
+        expect(notice).to start_with(notice_marker)
+        expect(open_fence?(body)).to be(false), "notice would render inside a code block (padding #{padding})"
+        expect(body.lines.last).to eq("```")
+        # Every kept source line is whole: none was cut mid-way.
+        expect(body.lines.grep(/riga \d{4}/)).to all(match(/\A- \d+:     puts 'riga \d{4}: àèìòù perché così'\n\z/))
+      end
+    end
+
+    it "reports the original size in the notice" do
+      md = build_with_project_name("p", big_diff_coverage)
+
+      expect(md).to match(/_Report truncated \(\d{6,} → #{max_bytes} bytes\)\. See the full HTML report/)
+    end
+
+    it "writes a truncated report that reads back as valid UTF-8" do
+      TestReportKit.configure do |c|
+        c.output_dir = tmpdir
+        c.project_name = "p#{'x' * 3}"
+      end
+      described_class.new(metrics: metrics.merge(pr_metrics: nil), diff_coverage: big_diff_coverage,
+                          config: TestReportKit.configuration).export
+
+      expect(read_report).to be_valid_encoding
+      expect(File.size(File.join(tmpdir, "report.md"))).to be <= max_bytes
+    end
+
+    it "does not split a multi-byte character when shortening a failure message", :aggregate_failures do
+      limit = described_class::FAILURE_MESSAGE_BYTES
+
+      (0..3).each do |offset|
+        failure = {
+          description: "Cart fails", file: "./spec/services/cart_spec.rb:42", duration: 0.1, status: "failed", slow: false,
+          exception: { class: "RuntimeError", message: ("a" * offset) + ("è" * limit), backtrace: [] }
+        }
+        md = described_class.new(metrics: metrics.merge(failed_tests: [failure]), diff_coverage: nil, config: config).build
+
+        expect(md).to be_valid_encoding, "invalid UTF-8 at offset #{offset}"
+        expect(md).to include("è…\n```")
+      end
+    end
+
+    it "keeps a failure message containing a code fence inside its own block" do
+      failure = {
+        description: "Docs render", file: "./spec/docs_spec.rb:3", duration: 0.1, status: "failed", slow: false,
+        exception: { class: "RuntimeError", message: "expected:\n```\nfoo\n```\nto be rendered", backtrace: [] }
+      }
+      md = described_class.new(metrics: metrics.merge(failed_tests: [failure]), diff_coverage: nil, config: config).build
+
+      expect(md).to include("````\nRuntimeError:\nexpected:\n```\nfoo\n```\nto be rendered\n````")
+      expect(open_fence?(md)).to be(false)
+    end
+
+    it "does not raise on source lines that are not valid UTF-8", :aggregate_failures do
+      diff_coverage.files.first.uncovered_content << { type: :uncovered, line: 4, content: "  name = 'caf\xE9'".b }
+      diff_coverage.files.first.uncovered_content << { type: :uncovered, line: 5, content: "  note = '\xFF\xFEok'" }
+
+      md = exporter.build
+
+      expect(md).to be_valid_encoding
+      expect(md).to include("- 4:   name = 'caf\uFFFD'")
+      expect(md).to include("\uFFFDok'")
+    end
+
+    # The cut does not always land in the "Uncovered Changes" code block: a PR
+    # touching thousands of files overflows in the "Files changed" table, where
+    # no fence is open and nothing but the line rule keeps the last row whole.
+    context "when the cut lands outside a code block" do
+      let(:row_pattern) { /\A\| `app\/modelli\/città_\d{4}\.rb` \| 12\.5% \| 7 \|\n?\z/ }
+
+      def build_with_many_files(name, file_count: 2500)
+        TestReportKit.configure do |c|
+          c.output_dir = tmpdir
+          c.project_name = name
+        end
+        files = (1..file_count).map do |n|
+          { path: format("app/modelli/città_%04d.rb", n), coverage_pct: 12.5, uncovered: 7, not_loaded: false }
+        end
+        pr = metrics[:pr_metrics].merge(file_count: file_count, files: files, related_slowest_tests: [])
+        described_class.new(metrics: metrics.merge(pr_metrics: pr), diff_coverage: nil, config: TestReportKit.configuration).build
+      end
+
+      it "keeps only whole table rows and adds no fence", :aggregate_failures do
+        (0..40).each do |padding|
+          md = build_with_many_files("p#{'x' * padding}")
+          body, _, notice = md.rpartition("\n\n---\n\n")
+          rows = body.lines.drop_while { |line| !line.start_with?("|------|---------------|") }.drop(1)
+
+          expect(md).to be_valid_encoding
+          expect(md.bytesize).to be <= max_bytes
+          expect(notice).to start_with(notice_marker)
+          expect(rows.size).to be > 1000
+          expect(rows).to all(match(row_pattern)), "a table row was cut mid-way (padding #{padding})"
+          expect(body).not_to include("```")
+        end
+      end
+    end
+
+    # A minified file or a data blob: one source line longer than the whole
+    # budget. Whole lines cannot be kept then.
+    context "when a single line is longer than the limit" do
+      it "drops the line and still closes the code block", :aggregate_failures do
+        diff_coverage.files.first.uncovered_content << { type: :uncovered, line: 4, content: "dati = '#{'è' * 40_000}'" }
+        diff_coverage.files.first.uncovered_content << { type: :uncovered, line: 5, content: "puts dati" }
+
+        md = exporter.build
+        body, _, notice = md.rpartition("\n\n---\n\n")
+
+        expect(md).to be_valid_encoding
+        expect(md.bytesize).to be <= max_bytes
+        expect(notice).to start_with(notice_marker)
+        expect(body).to end_with("- 3:   end\n```")
+        expect(open_fence?(body)).to be(false)
+      end
+
+      # No line break to fall back on: a cut inside the line is the only way to
+      # keep anything. It must still not split a character, wherever it lands.
+      it "cuts inside it without splitting a character when there is no earlier line", :aggregate_failures do
+        (0..3).each do |offset|
+          md = exporter.send(:truncate, ("a" * offset) + ("è" * 40_000))
+
+          expect(md).to be_valid_encoding, "invalid UTF-8 at offset #{offset}"
+          expect(md.bytesize).to be <= max_bytes
+          expect(md.bytesize).to be > max_bytes - 200
+          expect(md).to include(notice_marker)
+          expect(md).not_to include("\uFFFD")
+        end
+      end
+    end
+  end
+
+  # With no locale, Dir.pwd is tagged ASCII-8BIT and so is the project name
+  # derived from it. Interpolated into a UTF-8 report next to any non-ASCII
+  # character, that raised Encoding::CompatibilityError.
+  describe "a project name that is not tagged UTF-8" do
+    def build_in(project_root)
+      TestReportKit.configure do |c|
+        c.output_dir = tmpdir
+        c.project_name = nil
+        c.project_root = project_root
+      end
+      described_class.new(metrics: metrics, diff_coverage: diff_coverage, config: TestReportKit.configuration).build
+    end
+
+    it "reads the name as UTF-8", :aggregate_failures do
+      ["/srv/caffè".b, "/srv/caffè".dup.force_encoding(Encoding::US_ASCII)].each do |project_root|
+        md = nil
+        expect { md = build_in(project_root) }.not_to raise_error
+
+        expect(md.encoding).to eq(Encoding::UTF_8)
+        expect(md.lines.first).to eq("# Test Report: caffè\n")
+        expect(md).to include("gate 90% — FAIL")
+      end
+    end
+
+    it "replaces bytes that are not valid UTF-8", :aggregate_failures do
+      md = nil
+      expect { md = build_in("/srv/caf\xE9".b) }.not_to raise_error
+
+      expect(md).to be_valid_encoding
+      expect(md.lines.first).to eq("# Test Report: caf\uFFFD\n")
+    end
+  end
+
+  describe "a related test whose description is not valid UTF-8" do
+    it "prints it with a replacement character instead of raising", :aggregate_failures do
+      metrics[:pr_metrics][:related_slowest_tests].first[:description] = "Cart [caf\xE9] perch\xC3\xA9".b
+
+      md = nil
+      expect { md = exporter.build }.not_to raise_error
+
+      expect(md).to be_valid_encoding
+      expect(md).to include("| Cart \\[caf\uFFFD\\] perché | 0.5s | passed |")
+    end
+  end
+
+  # File references are split with a regexp to build line links; a regexp on a
+  # string that is not valid in its own encoding raises.
+  describe "a failing test whose file path is not valid UTF-8" do
+    let(:config) do
+      TestReportKit.configure do |c|
+        c.output_dir = tmpdir
+        c.project_name = "test_app"
+        c.github_url = "https://github.com/acme/widgets"
+      end
+      TestReportKit.configuration
+    end
+
+    it "links it with a replacement character instead of raising", :aggregate_failures do
+      [Encoding::ASCII_8BIT, Encoding::US_ASCII, Encoding::UTF_8].each do |encoding|
+        failure = {
+          description: "Caffè fails", file: "./spec/models/caf\xE9_spec.rb:7".dup.force_encoding(encoding),
+          duration: 0.1, status: "failed", slow: false, exception: nil
+        }
+        md = nil
+        expect do
+          md = with_env("TEST_REPORT_SHA" => "deadbee") do
+            described_class.new(metrics: metrics.merge(failed_tests: [failure]), diff_coverage: diff_coverage, config: config).build
+          end
+        end.not_to raise_error
+
+        expect(md).to be_valid_encoding
+        expect(md).to include("### [`./spec/models/caf\uFFFD_spec.rb:7`](https://github.com/acme/widgets/blob/deadbee/spec/models/caf\uFFFD_spec.rb#L7)")
       end
     end
   end

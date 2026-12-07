@@ -45,12 +45,12 @@ module TestReportKit
     def pr_metrics
       return nil unless @diff_coverage
 
-      pr_paths = @diff_coverage.files.map(&:path)
+      # Paths are whatever bytes `git diff` printed, in the locale's encoding.
+      pr_paths = @diff_coverage.files.map { |f| utf8(f.path) }
       pr_spec_paths = pr_paths.flat_map { |p| candidate_spec_paths(p) }.uniq
 
       pr_examples = (@rspec&.dig("examples") || []).select do |e|
-        spec_path = e["file_path"].to_s.sub(%r{^\./}, "")
-        pr_spec_paths.include?(spec_path)
+        pr_spec_paths.include?(normalize_spec_path(e["file_path"]))
       end
 
       total_time = pr_examples.sum { |e| (e["run_time"] || 0).to_f }
@@ -70,7 +70,7 @@ module TestReportKit
         diff_coverage_passed: @diff_coverage.passed,
         files: @diff_coverage.files.map do |f|
           {
-            path: f.path,
+            path: utf8(f.path),
             coverage_pct: f.diff_coverage_pct,
             uncovered: f.uncovered_lines.size,
             not_loaded: f.not_loaded
@@ -110,61 +110,87 @@ module TestReportKit
       total = covered = branch_total = branch_covered = 0
 
       @simplecov.each_value do |data|
-        lines = data.is_a?(Hash) ? data["lines"] : data
-        t, c = count_coverage(lines)
+        t, c = count_coverage(lines_of(data))
         total += t
         covered += c
 
-        branches = data.is_a?(Hash) ? data.fetch("branches", {}) : {}
-        branches.each_value do |branch_data|
-          branch_data.each_value do |count|
-            branch_total += 1
-            branch_covered += 1 if count > 0
-          end
-        end
+        bt, bc = count_branches(data)
+        branch_total += bt
+        branch_covered += bc
       end
 
-      pct = ->(c, t) { t > 0 ? (c.to_f / t * 100).round(1) : 0.0 }
       {
         total_lines: total, covered_lines: covered, missed_lines: total - covered,
-        coverage_pct: pct[covered, total],
+        coverage_pct: total > 0 ? percentage(covered, total) : 0.0,
         branch_total: branch_total, branch_covered: branch_covered,
-        branch_coverage_pct: pct[branch_covered, branch_total]
+        # nil, not 0.0, when no branch data was collected at all (SimpleCov
+        # without `enable_coverage :branch`): "0.0%" would read as "no branch
+        # is covered". Consumers render nil as "not collected".
+        branch_coverage_pct: branch_total > 0 ? percentage(branch_covered, branch_total) : nil
       }
+    end
+
+    def lines_of(data)
+      data.is_a?(Hash) ? data["lines"] : data
     end
 
     def count_coverage(lines_array)
       total = covered = 0
       (lines_array || []).each do |count|
-        next if count.nil?
+        next unless count.is_a?(Numeric) # nil = not executable
         total += 1
         covered += 1 if count > 0
       end
       [total, covered]
     end
 
+    # SimpleCov branch data: { condition => { arm => hit_count } }. Absent for
+    # line-only resultsets (a bare array, no "branches" key, or a null value).
+    def count_branches(data)
+      branches = data.is_a?(Hash) ? data["branches"] : nil
+      return [0, 0] unless branches.is_a?(Hash)
+
+      total = covered = 0
+      branches.each_value do |arms|
+        next unless arms.is_a?(Hash)
+
+        arms.each_value do |count|
+          total += 1
+          covered += 1 if count.to_i > 0
+        end
+      end
+      [total, covered]
+    end
+
+    def percentage(part, whole)
+      (part.to_f / whole * 100).round(1)
+    end
+
     # ── Per-file coverage ──
 
+    # Memoised: five consumers (file_coverage, risk_scores, high_risk,
+    # over_tested, untested_hot_paths) read this list, and building it walks
+    # every line of every tracked file. The entries are shared between those
+    # consumers, so treat them as read-only (over_tested uses #merge).
     def file_coverage_list
+      @file_coverage_list ||= build_file_coverage_list
+    end
+
+    def build_file_coverage_list
       return [] unless @simplecov
 
       churn_files = @git_churn&.dig("files") || {}
 
       @simplecov.map do |abs_path, data|
-        lines = data.is_a?(Hash) ? data["lines"] : data
         relative = strip_to_relative(abs_path)
 
-        total, covered = count_coverage(lines)
-        cov_pct = total > 0 ? (covered.to_f / total * 100).round(1) : 0.0
+        total, covered = count_coverage(lines_of(data))
+        cov_pct = total > 0 ? percentage(covered, total) : 0.0
         churn = churn_files[relative] || 0
         risk = (churn * (100 - cov_pct)).round(0)
 
-        branches = data.is_a?(Hash) ? data.fetch("branches", {}) : {}
-        b_total = b_covered = 0
-        branches.each_value do |bd|
-          bd.each_value { |c| b_total += 1; b_covered += 1 if c > 0 }
-        end
-        branch_pct = b_total > 0 ? (b_covered.to_f / b_total * 100).round(1) : nil
+        b_total, b_covered = count_branches(data)
+        branch_pct = b_total > 0 ? percentage(b_covered, b_total) : nil
 
         {
           path: relative,
@@ -360,21 +386,30 @@ module TestReportKit
       file_coverage_list.select { |f| f[:churn] > 5 && f[:coverage_pct] < 70 }
     end
 
+    # Coverage > 90% and more than 10s spent in the file's own specs. "Own
+    # specs" is the same mapping the PR scope uses (candidate_spec_paths), so
+    # the two features cannot disagree about which spec belongs to a file.
     def over_tested_files
       return [] unless @rspec && @rspec["examples"]
 
       file_times = Hash.new(0.0)
       @rspec["examples"].each do |e|
-        file_times[e["file_path"]] += (e["run_time"] || 0)
+        file_times[normalize_spec_path(e["file_path"])] += (e["run_time"] || 0).to_f
       end
 
-      file_coverage_list.select do |f|
-        spec_path = "./spec/#{f[:path].sub('app/', '').sub('.rb', '_spec.rb')}"
-        f[:coverage_pct] > 90 && (file_times[spec_path] || 0) > 10
-      end.map do |f|
-        spec_path = "./spec/#{f[:path].sub('app/', '').sub('.rb', '_spec.rb')}"
-        f.merge(total_test_time: (file_times[spec_path] || 0).round(1))
+      file_coverage_list.filter_map do |f|
+        next unless f[:coverage_pct] > 90
+
+        test_time = candidate_spec_paths(f[:path]).sum { |spec_path| file_times.fetch(spec_path, 0.0) }
+        next unless test_time > 10
+
+        f.merge(total_test_time: test_time.round(1))
       end
+    end
+
+    # RSpec reports "./spec/x_spec.rb"; candidate_spec_paths yields "spec/x_spec.rb".
+    def normalize_spec_path(file_path)
+      file_path.to_s.sub(%r{\A\./}, "")
     end
 
     def false_security_files
@@ -420,7 +455,23 @@ module TestReportKit
     # ── Helpers ──
 
     def strip_to_relative(abs_path)
-      abs_path.sub(%r{^#{Regexp.escape(@config.project_root)}/?}, "")
+      utf8(abs_path).sub(project_root_prefix, "")
+    end
+
+    # project_root defaults to Dir.pwd, which is tagged with the locale's
+    # encoding: ASCII-8BIT when no locale is set. A regexp built from that does
+    # not match the UTF-8 paths SimpleCov reports as soon as the directory name
+    # has a non-ASCII character, so the root is read as UTF-8 first.
+    def project_root_prefix
+      @project_root_prefix ||= %r{\A#{Regexp.escape(utf8(@config.project_root))}/?}
+    end
+
+    # Text of unknown provenance (paths from git, the working directory) as
+    # valid UTF-8: bytes are read as UTF-8, invalid sequences become U+FFFD.
+    def utf8(text)
+      string = text.to_s
+      string = string.dup.force_encoding(Encoding::UTF_8) unless string.encoding == Encoding::UTF_8
+      string.valid_encoding? ? string : string.scrub
     end
 
     def format_duration(seconds)

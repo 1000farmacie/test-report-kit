@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require "spec_helper"
+require "test_report_kit/diff_coverage"
 require "test_report_kit/metrics_calculator"
 require "json"
 
@@ -30,11 +31,11 @@ RSpec.describe TestReportKit::MetricsCalculator do
     }
   end
 
-  let(:rspec_data) { JSON.parse(File.read(File.join(FIXTURES_PATH, "rspec_results.json"))) }
-  let(:factory_prof_data) { JSON.parse(File.read(File.join(FIXTURES_PATH, "factory_prof.json"))) }
-  let(:event_prof_data) { JSON.parse(File.read(File.join(FIXTURES_PATH, "event_prof.json"))) }
-  let(:rspec_dissect_data) { JSON.parse(File.read(File.join(FIXTURES_PATH, "rspec_dissect.json"))) }
-  let(:git_churn_data) { JSON.parse(File.read(File.join(FIXTURES_PATH, "git_churn.json"))) }
+  let(:rspec_data) { JSON.parse(File.read(File.join(FIXTURES_PATH, "rspec_results.json"), encoding: "UTF-8")) }
+  let(:factory_prof_data) { JSON.parse(File.read(File.join(FIXTURES_PATH, "factory_prof.json"), encoding: "UTF-8")) }
+  let(:event_prof_data) { JSON.parse(File.read(File.join(FIXTURES_PATH, "event_prof.json"), encoding: "UTF-8")) }
+  let(:rspec_dissect_data) { JSON.parse(File.read(File.join(FIXTURES_PATH, "rspec_dissect.json"), encoding: "UTF-8")) }
+  let(:git_churn_data) { JSON.parse(File.read(File.join(FIXTURES_PATH, "git_churn.json"), encoding: "UTF-8")) }
   let(:diff_coverage) { nil }
 
   let(:calculator) do
@@ -75,6 +76,71 @@ RSpec.describe TestReportKit::MetricsCalculator do
       )
       expect(calc.call[:overall_coverage]).to be_nil
     end
+
+    # "0.0%" reads as "no branch is covered". With no branch data at all (the
+    # host runs SimpleCov without `enable_coverage :branch`) there is no figure
+    # to report, and consumers render nil as "not collected".
+    context "when SimpleCov collected no branch data" do
+      it "reports branch coverage as nil instead of 0.0%", :aggregate_failures do
+        cov = result[:overall_coverage]
+
+        expect(cov[:branch_total]).to eq(0)
+        expect(cov[:branch_coverage_pct]).to be_nil
+        expect(cov[:coverage_pct]).to be_a(Float)
+      end
+
+      it "treats line-only resultsets (bare arrays, missing or null branches) the same way" do
+        calc = described_class.new(
+          simplecov_data: {
+            "/app/app/models/legacy.rb" => [1, 0, nil],
+            "/app/app/models/plain.rb" => { "lines" => [1, 1] },
+            "/app/app/models/null_branches.rb" => { "lines" => [1, 0], "branches" => nil }
+          },
+          rspec_data: nil, factory_prof_data: nil, event_prof_data: nil,
+          rspec_dissect_data: nil, git_churn_data: nil, diff_coverage: nil, config: config
+        )
+
+        expect(calc.call[:overall_coverage]).to include(branch_total: 0, branch_coverage_pct: nil, total_lines: 6)
+      end
+    end
+
+    context "when SimpleCov collected branch data" do
+      let(:simplecov_data) do
+        {
+          "/app/app/models/order.rb" => {
+            "lines" => [1, 1, 0],
+            "branches" => {
+              "[:if, 0, 2, 4, 6, 7]" => { "[:then, 1, 3, 6, 3, 10]" => 3, "[:else, 2, 5, 6, 5, 10]" => 0 },
+              "[:unless, 3, 8, 4, 8, 20]" => { "[:then, 4, 8, 4, 8, 9]" => 0, "[:else, 5, 8, 4, 8, 20]" => 0 }
+            }
+          }
+        }
+      end
+
+      it "computes the percentage, including a genuine 0-covered branch count", :aggregate_failures do
+        cov = result[:overall_coverage]
+
+        expect(cov[:branch_total]).to eq(4)
+        expect(cov[:branch_covered]).to eq(1)
+        expect(cov[:branch_coverage_pct]).to eq(25.0)
+      end
+
+      it "keeps a real 0.0% when branches exist and none is covered" do
+        simplecov_data["/app/app/models/order.rb"]["branches"].each_value { |arms| arms.each_key { |arm| arms[arm] = 0 } }
+
+        expect(result[:overall_coverage][:branch_coverage_pct]).to eq(0.0)
+      end
+    end
+
+    it "keeps reporting 0.0% line coverage when there are no executable lines" do
+      calc = described_class.new(
+        simplecov_data: { "/app/app/models/empty.rb" => { "lines" => [nil, nil], "branches" => {} } },
+        rspec_data: nil, factory_prof_data: nil, event_prof_data: nil,
+        rspec_dissect_data: nil, git_churn_data: nil, diff_coverage: nil, config: config
+      )
+
+      expect(calc.call[:overall_coverage]).to include(total_lines: 0, coverage_pct: 0.0)
+    end
   end
 
   describe "file_coverage" do
@@ -95,6 +161,17 @@ RSpec.describe TestReportKit::MetricsCalculator do
       cart = files.find { |f| f[:path] == "app/services/cart_optimizer.rb" }
       expected_risk = (18 * (100 - cart[:coverage_pct])).round(0)
       expect(cart[:risk_score]).to eq(expected_risk)
+    end
+
+    # The list feeds five consumers (file_coverage, risk_scores, high_risk,
+    # over_tested, untested_hot_paths). On a real resultset that is several
+    # thousand files walked line by line, five times over.
+    it "walks the SimpleCov resultset once per report, not once per consumer" do
+      allow(calculator).to receive(:strip_to_relative).and_call_original
+
+      result
+
+      expect(calculator).to have_received(:strip_to_relative).exactly(simplecov_data.size).times
     end
   end
 
@@ -172,6 +249,61 @@ RSpec.describe TestReportKit::MetricsCalculator do
       # pricing_engine has 22 commits and no coverage data
       paths = hot.map { |f| f[:path] }
       expect(paths).to include("app/services/pricing_engine.rb")
+    end
+
+    # over_tested used `sub('app/', '').sub('.rb', '_spec.rb')` -- a first-occurrence
+    # string replace -- while PR scoping used candidate_spec_paths. The two
+    # disagreed about which spec belongs to a source file.
+    describe "over-tested files" do
+      let(:simplecov_data) do
+        {
+          "/app/app/models/product.rb" => { "lines" => [1, 1, 1, 1], "branches" => {} },
+          "/app/lib/pricing/engine.rb" => { "lines" => [1, 1, 1, 1], "branches" => {} },
+          "/app/lib/app/widget.rb" => { "lines" => [1, 1, 1, 1], "branches" => {} },
+          "/app/app/models/order.rb" => { "lines" => [1, 0, 0, 0], "branches" => {} }
+        }
+      end
+
+      let(:rspec_data) do
+        {
+          "examples" => [
+            { "file_path" => "./spec/models/product_spec.rb", "run_time" => 7.5, "status" => "passed" },
+            { "file_path" => "./spec/models/product_spec.rb", "run_time" => 4.25, "status" => "passed" },
+            { "file_path" => "./spec/pricing/engine_spec.rb", "run_time" => 6.0, "status" => "passed" },
+            { "file_path" => "spec/lib/pricing/engine_spec.rb", "run_time" => 6.5, "status" => "passed" },
+            { "file_path" => "./spec/lib/widget_spec.rb", "run_time" => 30.0, "status" => "passed" },
+            { "file_path" => "./spec/models/order_spec.rb", "run_time" => 40.0, "status" => "passed" }
+          ],
+          "summary" => {}
+        }
+      end
+
+      let(:over_tested) { result[:insights][:over_tested].to_h { |f| [f[:path], f[:total_test_time]] } }
+
+      it "still flags an app/ file with high coverage and a slow spec" do
+        expect(over_tested).to include("app/models/product.rb" => 11.8)
+      end
+
+      it "finds the specs of a lib/ file under both conventions, with or without a ./ prefix" do
+        expect(over_tested).to include("lib/pricing/engine.rb" => 12.5)
+      end
+
+      it "does not attribute an unrelated spec through a mid-path 'app/' replacement" do
+        # Old mapping: lib/app/widget.rb -> ./spec/lib/widget_spec.rb (30s) -- wrong file.
+        expect(over_tested).not_to include("lib/app/widget.rb")
+      end
+
+      it "leaves out files below the coverage bar however slow their spec" do
+        expect(over_tested).not_to include("app/models/order.rb")
+      end
+
+      it "agrees with the PR-scope mapping for every flagged file" do
+        spec_files = rspec_data["examples"].map { |e| e["file_path"].sub(%r{\A\./}, "") }
+
+        result[:insights][:over_tested].each do |file|
+          expect(calculator.send(:candidate_spec_paths, file[:path]) & spec_files).not_to be_empty
+        end
+      end
     end
 
     context "when churn includes non-Ruby files" do
@@ -264,6 +396,98 @@ RSpec.describe TestReportKit::MetricsCalculator do
           expect(pr[:pr_spec_paths]).to include("spec/lib/foo/bar_spec.rb")
         end
       end
+
+      # Paths come straight from `git diff`, tagged with the locale's encoding
+      # (ASCII-8BIT or US-ASCII when no locale is set) and are not necessarily
+      # valid UTF-8. A regexp on such a string raises.
+      context "when a changed path is not valid UTF-8 text" do
+        def diff_for(path)
+          TestReportKit::DiffCoverage::Result.new(
+            base_branch: "main", base_sha: "abc", head_sha: "def",
+            total_changed_lines: 1, executable_changed_lines: 1,
+            covered_changed_lines: 0, uncovered_changed_lines: 1,
+            diff_coverage_pct: 0.0, threshold: 90, passed: false,
+            files: [
+              TestReportKit::DiffCoverage::FileCoverage.new(
+                path: path, changed_lines: [1], covered_lines: [], uncovered_lines: [1],
+                non_executable_lines: [], diff_coverage_pct: 0.0, not_loaded: false, uncovered_content: []
+              )
+            ]
+          )
+        end
+
+        def pr_metrics_for(path)
+          described_class.new(
+            simplecov_data: simplecov_data, rspec_data: rspec_data, factory_prof_data: nil,
+            event_prof_data: nil, rspec_dissect_data: nil, git_churn_data: nil,
+            diff_coverage: diff_for(path), config: config
+          ).call[:pr_metrics]
+        end
+
+        it "reads binary and US-ASCII-tagged paths as UTF-8", :aggregate_failures do
+          ["app/models/caffè.rb".b, "app/models/caffè.rb".dup.force_encoding(Encoding::US_ASCII)].each do |path|
+            pr = pr_metrics_for(path)
+
+            expect(pr[:pr_paths]).to eq(["app/models/caffè.rb"])
+            expect(pr[:pr_spec_paths]).to eq(["spec/models/caffè_spec.rb"])
+            expect(pr[:files].first[:path]).to eq("app/models/caffè.rb")
+            expect(pr[:files].first[:path].encoding).to eq(Encoding::UTF_8)
+          end
+        end
+
+        it "replaces invalid bytes instead of raising", :aggregate_failures do
+          ["app/models/caf\xE9.rb".b, "app/models/caf\xE9.rb".dup.force_encoding(Encoding::UTF_8),
+           "app/models/caf\xE9.rb".dup.force_encoding(Encoding::US_ASCII)].each do |path|
+            pr = nil
+            expect { pr = pr_metrics_for(path) }.not_to raise_error
+
+            expect(pr[:pr_paths]).to eq(["app/models/caf\uFFFD.rb"])
+            expect(pr[:pr_spec_paths]).to eq(["spec/models/caf\uFFFD_spec.rb"])
+          end
+        end
+      end
+    end
+  end
+
+  # With no locale, Dir.pwd -- the default project_root -- is tagged ASCII-8BIT.
+  # SimpleCov's paths come out of JSON.parse as UTF-8, so in a checkout whose
+  # path has a non-ASCII character the two did not mix: "incompatible encoding
+  # regexp match (ASCII-8BIT regexp with UTF-8 string)".
+  describe "a project root that is not tagged UTF-8" do
+    let(:simplecov_data) do
+      {
+        "/srv/caffè/app/models/order.rb" => { "lines" => [1, 0, nil], "branches" => {} },
+        "/srv/caffè/app/models/città.rb" => { "lines" => [1, 1], "branches" => {} }
+      }
+    end
+
+    [
+      ["ASCII-8BIT", ->(root) { root.b }],
+      ["US-ASCII", ->(root) { root.dup.force_encoding(Encoding::US_ASCII) }],
+      ["UTF-8", ->(root) { root }]
+    ].each do |label, tag|
+      it "makes paths relative when the root is tagged #{label}", :aggregate_failures do
+        config.project_root = tag.call("/srv/caffè")
+
+        paths = nil
+        expect { paths = calculator.call[:file_coverage].map { |f| f[:path] } }.not_to raise_error
+
+        expect(paths).to contain_exactly("app/models/order.rb", "app/models/città.rb")
+      end
+    end
+
+    it "reads SimpleCov paths that are not tagged UTF-8 the same way" do
+      config.project_root = "/srv/caffè"
+      simplecov_data.transform_keys!(&:b)
+
+      expect(calculator.call[:file_coverage].map { |f| f[:path] }).to contain_exactly("app/models/order.rb", "app/models/città.rb")
+    end
+
+    it "leaves a path outside the root as it is" do
+      config.project_root = "/srv/altrove".b
+
+      expect(calculator.call[:file_coverage].map { |f| f[:path] })
+        .to contain_exactly("/srv/caffè/app/models/order.rb", "/srv/caffè/app/models/città.rb")
     end
   end
 end

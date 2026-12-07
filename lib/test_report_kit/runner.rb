@@ -3,6 +3,7 @@
 require "fileutils"
 require "json"
 require "open3"
+require "rbconfig"
 require_relative "data_loader"
 require_relative "diff_coverage"
 require_relative "metrics_calculator"
@@ -12,27 +13,72 @@ require_relative "markdown_exporter"
 
 module TestReportKit
   class Runner
+    # Runs in the child INSTEAD of the `rspec` executable when the gem generated its
+    # own SimpleCov init (see #rspec_invocation). It loads the init — and with it
+    # SimpleCov — before RSpec exists, i.e. before RSpec reads the project's `.rspec`
+    # and requires `rails_helper`, then hands over to the real RSpec executable:
+    #
+    # - `Gem.bin_path` resolves rspec-core's own Ruby executable inside the bundle
+    #   (`bundle exec` has already activated bundler/setup through RUBYOPT). An `rspec`
+    #   found on PATH is avoided on purpose: with rbenv/asdf shims it is a shell script.
+    # - `$PROGRAM_NAME` is set first so the process still looks like `rspec` to
+    #   SimpleCov's command-name guesser and to host code that inspects `$0`.
+    # - ARGV is [init path, *rspec arguments]; the shift leaves RSpec its own arguments.
+    # - The process title is then set to the executable plus those arguments, as
+    #   `bundle exec rspec` does, so `ps` / `pgrep -f` still show which spec paths a
+    #   (hung, memory-hungry) shard is running. Assigning `$PROGRAM_NAME` alone leaves
+    #   a title without arguments.
+    # - Because RSpec is `load`ed from this script, every backtrace ends with the
+    #   script's own two frames (`-e:1:in 'load'`, `-e:1:in '<main>'`). RSpec's default
+    #   exclusion patterns do not cover them, so they would trail every failure in the
+    #   console, in rspec_results.json and in the dashboard — and, worse, would be the
+    #   only frames left of a failure raised wholly inside gems, where RSpec otherwise
+    #   falls back to printing the full backtrace. Hence the extra exclusion pattern;
+    #   requiring rspec/core here is what the executable does first anyway.
+    RSPEC_BOOTSTRAP = [
+      'rspec = Gem.bin_path("rspec-core", "rspec")',
+      "$PROGRAM_NAME = rspec",
+      "require ARGV.shift",
+      'Process.setproctitle([rspec, *ARGV].join(" "))',
+      'require "rspec/core"',
+      'RSpec.configuration.backtrace_exclusion_patterns << /\A-e:\d+:in /',
+      "load rspec"
+    ].join("; ").freeze
+
     def initialize(config, mode: :full)
       @config = config
       @mode = mode
     end
 
+    # Always returns an Integer: the rake tasks pass the result straight to
+    # Kernel#exit, which raises a TypeError for nil.
     def run!
-      case @mode
-      when :full    then run_full
-      when :coverage then run_coverage
-      when :profile  then run_profile
-      when :generate then run_generate
-      else raise Error, "Unknown mode: #{@mode}"
-      end
+      exit_code =
+        case @mode
+        when :full     then run_full
+        when :coverage then run_coverage
+        when :profile  then run_profile
+        when :generate then run_generate
+        else raise Error, "Unknown mode: #{@mode}"
+        end
+      return exit_code if exit_code.is_a?(Integer)
+
+      warn "TestReportKit: the #{@mode} run produced no exit code — treating it as failed"
+      1
     end
 
     private
 
-    def run_full    = run_pipeline(coverage: true, profiling: true)
+    def run_full     = run_pipeline(coverage: true, profiling: true)
     def run_coverage = run_pipeline(coverage: true, profiling: false)
     def run_profile  = run_pipeline(coverage: false, profiling: true)
-    def run_generate = (generate_report; 0)
+
+    # No test run here (this is also what `rake test_report:merge` ends with), but the
+    # coverage gates apply to the generated report exactly as they do after a run.
+    def run_generate
+      generate_report
+      check_thresholds(0)
+    end
 
     def run_pipeline(coverage:, profiling:)
       validate_dependencies(require_simplecov: coverage, require_test_prof: profiling)
@@ -43,29 +89,70 @@ module TestReportKit
       check_thresholds(rspec_exit)
     end
 
+    # Applies the `fail_on_coverage` / `fail_on_diff_coverage` gates to the report
+    # that was just generated and returns the exit code for the whole run.
+    #
+    # A gate that is enabled but cannot be evaluated (no coverage data, a diff that
+    # could not be computed, an unreadable summary) FAILS: passing silently would
+    # turn the gate off exactly when something went wrong upstream.
     def check_thresholds(rspec_exit)
+      # Gates never mask a failing (or killed) test run: its exit code always wins.
       return rspec_exit unless rspec_exit == 0
+      # A :profile run does not collect coverage on purpose; whatever coverage is on
+      # disk is left over from an earlier run and must not be gated on.
+      return rspec_exit if @mode == :profile
+      return rspec_exit unless @config.fail_on_coverage || @config.fail_on_diff_coverage
 
+      failures = gate_failures
+      failures.each { |message| warn "TestReportKit: #{message}" }
+      failures.empty? ? rspec_exit : 1
+    end
+
+    def gate_failures
       summary_path = File.join(@config.output_dir, "summary.json")
-      return rspec_exit unless File.exist?(summary_path)
-
-      summary = JSON.parse(File.read(summary_path))
-
-      if @config.fail_on_coverage && summary["coverage_pct"]
-        if summary["coverage_pct"] < @config.coverage_threshold
-          warn "TestReportKit: Coverage #{summary['coverage_pct']}% is below threshold #{@config.coverage_threshold}%"
-          return 1
-        end
+      summary = read_summary(summary_path)
+      unless summary
+        return ["Coverage gates are enabled but #{summary_path} could not be read — " \
+                "failing the run rather than passing it unverified"]
       end
 
-      if @config.fail_on_diff_coverage && summary["diff_coverage_passed"] == false
-        warn "TestReportKit: Diff coverage #{summary['diff_coverage_pct']}% is below threshold #{summary['diff_coverage_threshold']}%"
-        return 1
-      end
+      failures = []
+      failures << coverage_gate_failure(summary) if @config.fail_on_coverage
+      failures << diff_coverage_gate_failure(summary) if @config.fail_on_diff_coverage
+      failures.compact
+    end
 
-      rspec_exit
-    rescue JSON::ParserError
-      rspec_exit
+    def coverage_gate_failure(summary)
+      coverage_pct = summary["coverage_pct"]
+      unless coverage_pct.is_a?(Numeric)
+        return "Coverage gate failed: no coverage data was found, so coverage cannot be checked against the " \
+               "#{@config.coverage_threshold}% threshold (fail_on_coverage is enabled). " \
+               "Check that SimpleCov ran and wrote coverage/.resultset.json"
+      end
+      return nil unless coverage_pct < @config.coverage_threshold
+
+      "Coverage #{coverage_pct}% is below threshold #{@config.coverage_threshold}%"
+    end
+
+    def diff_coverage_gate_failure(summary)
+      if @diff_coverage_unavailable_reason
+        return "Diff coverage gate failed: diff coverage could not be computed " \
+               "(#{@diff_coverage_unavailable_reason}) and fail_on_diff_coverage is enabled"
+      end
+      # nil means there was nothing to gate (on the base branch itself, or no changed
+      # application code) — only an explicit `false` is a failure.
+      return nil unless summary["diff_coverage_passed"] == false
+
+      "Diff coverage #{summary['diff_coverage_pct']}% is below threshold #{summary['diff_coverage_threshold']}%"
+    end
+
+    def read_summary(path)
+      return nil unless File.exist?(path)
+
+      summary = JSON.parse(File.read(path, encoding: "UTF-8").scrub)
+      summary.is_a?(Hash) ? summary : nil
+    rescue JSON::ParserError, SystemCallError
+      nil
     end
 
     # ── Pipeline steps ──
@@ -98,16 +185,17 @@ module TestReportKit
       # collected during local runs.
       %w[.simplecov spec/spec_helper.rb].each do |relative|
         path = File.join(@config.project_root, relative)
-        next unless File.exist?(path) && File.read(path).include?("SimpleCov.start")
+        next unless File.exist?(path) && read_text(path).include?("SimpleCov.start")
 
         puts "TestReportKit: Using existing SimpleCov configuration from #{relative}"
         return
       end
 
-      # Generate SimpleCov init file
-      init_path = File.join(@config.project_root, "tmp", "test_report_kit_simplecov_init.rb")
+      # Generate SimpleCov init file. The path is absolute because the child `require`s
+      # it (see RSPEC_BOOTSTRAP), and a relative path would be searched on $LOAD_PATH.
+      init_path = File.expand_path(File.join(@config.project_root, "tmp", "test_report_kit_simplecov_init.rb"))
       FileUtils.mkdir_p(File.dirname(init_path))
-      File.write(init_path, simplecov_init_content)
+      File.write(init_path, simplecov_init_content, encoding: "UTF-8")
       @simplecov_init_path = init_path
       puts "TestReportKit: Generated SimpleCov configuration at #{init_path}"
     end
@@ -115,6 +203,31 @@ module TestReportKit
     def run_rspec(profiling:, coverage:)
       FileUtils.mkdir_p(@config.output_dir)
 
+      output_log = File.join(@config.output_dir, "test_output.log")
+      env, cmd_parts = rspec_invocation(profiling: profiling, coverage: coverage)
+
+      puts "TestReportKit: Running RSpec..."
+      start_cpu = Process.times
+      status, peak_memory_mb = stream_rspec(env, cmd_parts, output_log)
+      end_cpu = Process.times
+
+      rspec_exit = rspec_exit_code(status)
+      save_resource_usage(start_cpu, end_cpu, peak_memory_mb)
+
+      if profiling
+        split_profiler_output(output_log)
+        locate_and_copy_factory_prof
+        parse_event_prof_text(File.join(@config.output_dir, "event_prof_output.txt"))
+        parse_rspec_dissect_text(File.join(@config.output_dir, "rspec_dissect_output.txt"))
+      end
+
+      outcome = status&.signaled? ? "was killed; reporting" : "finished with"
+      puts "TestReportKit: RSpec #{outcome} exit code #{rspec_exit}"
+      rspec_exit
+    end
+
+    # Returns [env, argv] for the RSpec child process.
+    def rspec_invocation(profiling:, coverage:)
       env = {}
       if profiling && @config.profilers.include?(:factory_prof)
         env["FPROF"] = "json"
@@ -126,52 +239,95 @@ module TestReportKit
         env["RD_PROF"] = "1"
       end
 
-      rspec_json_path = File.join(@config.output_dir, "rspec_results.json")
-      output_log = File.join(@config.output_dir, "test_output.log")
-
-      cmd_parts = ["bundle", "exec", "rspec"]
-      cmd_parts += ENV["TEST_REPORT_SPECS"].split if ENV["TEST_REPORT_SPECS"]
-      cmd_parts += ["--require", @simplecov_init_path] if coverage && @simplecov_init_path
-      cmd_parts += ["--format", "json", "--out", rspec_json_path]
+      rspec_args = []
+      rspec_args += ENV["TEST_REPORT_SPECS"].split if ENV["TEST_REPORT_SPECS"]
+      rspec_args += ["--format", "json", "--out", File.join(@config.output_dir, "rspec_results.json")]
       # Don't add `--format progress` here. RSpec's default formatter is already `progress`
       # when no formatter is configured, and adding another explicit one stacks on top of any
       # formatter the host project configures (e.g. Fuubar in `RSpec.configure`), which makes
       # the captured `test_output.log` contain every line twice and breaks profiler parsing
       # downstream because section boundaries get duplicated.
 
-      puts "TestReportKit: Running RSpec..."
-      start_cpu = Process.times
+      if coverage && @simplecov_init_path
+        # Our generated init must run before ANYTHING of the host's is loaded. RSpec
+        # requires what the project's `.rspec` lists (`--require rails_helper`) before
+        # command-line `--require`s, so passing the init via `--require` lets a
+        # `rails_helper` that starts SimpleCov itself win: Coverage is then already
+        # running without branch coverage and our `SimpleCov.start` cannot switch it on.
+        # Exporting TEST_REPORT_KIT_SIMPLECOV alone is not enough either — the host
+        # would skip its own start, but ours would still only run after `rails_helper`
+        # had loaded the application, losing every file loaded at boot.
+        # So the init is loaded by a tiny bootstrap that then becomes RSpec, and the
+        # variable is exported as well so the host's guard holds from the very first line.
+        # RbConfig.ruby is the interpreter running this rake task — same Ruby, no PATH lookup.
+        env["TEST_REPORT_KIT_SIMPLECOV"] = "1"
+        cmd_parts = ["bundle", "exec", RbConfig.ruby, "-e", RSPEC_BOOTSTRAP, "--",
+                     File.expand_path(@simplecov_init_path), *rspec_args]
+      else
+        # Profile-only run, or the host's own SimpleCov configuration is authoritative
+        # (see #setup_simplecov): nothing of ours has to be loaded first.
+        cmd_parts = ["bundle", "exec", "rspec", *rspec_args]
+      end
+
+      [env, cmd_parts]
+    end
+
+    # Runs the child and returns [Process::Status, peak memory of the child in MB or nil].
+    def stream_rspec(env, cmd_parts, output_log)
+      status = nil
+      peak_memory_mb = nil
 
       # Tee the child's combined stdout/stderr to both $stdout (so CI step logs
-      # show progress and failures in real time) and `output_log` (which
-      # downstream profiler parsers still read byte-for-byte). `readpartial`
+      # show progress and failures in real time) and `output_log` (the raw bytes;
+      # the profiler parsers downstream read it back as UTF-8). `readpartial`
       # forwards each chunk as soon as the OS makes it available; the explicit
       # $stdout.flush keeps GH Actions from buffering line-bursts at job end.
       File.open(output_log, "wb") do |log|
         IO.popen([env, *cmd_parts, err: [:child, :out]], "rb") do |io|
-          until io.eof?
-            chunk = io.readpartial(4096)
-            $stdout.write(chunk)
-            $stdout.flush
-            log.write(chunk)
+          # `bundle exec` exec()s its command, so io.pid IS the RSpec process. The
+          # sampler runs in its own thread and never touches this loop.
+          sampler = PeakMemorySampler.new(io.pid).start
+          begin
+            until io.eof?
+              chunk = io.readpartial(4096)
+              $stdout.write(chunk)
+              $stdout.flush
+              log.write(chunk)
+            end
+          ensure
+            # Stopped before the block reaps the child, so the pid cannot have been
+            # recycled for an unrelated process while it was still being sampled.
+            peak_memory_mb = sampler.stop
           end
         end
-      end
-      rspec_exit = $?.exitstatus
-
-      end_cpu = Process.times
-
-      save_resource_usage(start_cpu, end_cpu)
-
-      if profiling
-        split_profiler_output(output_log)
-        locate_and_copy_factory_prof
-        parse_event_prof_text(File.join(@config.output_dir, "event_prof_output.txt"))
-        parse_rspec_dissect_text(File.join(@config.output_dir, "rspec_dissect_output.txt"))
+        status = $?
       end
 
-      puts "TestReportKit: RSpec finished with exit code #{rspec_exit}"
-      rspec_exit
+      [status, peak_memory_mb]
+    end
+
+    # Maps the child's Process::Status to an exit code. A child killed by a signal has
+    # no exit status (`exitstatus` is nil); it is reported the way a shell would,
+    # as 128 + signal number, so the run fails with a recognisable code.
+    def rspec_exit_code(status)
+      if status&.signaled?
+        signal_number = status.termsig
+        signal_name = Signal.signame(signal_number)
+        label = signal_name ? "SIG#{signal_name}" : "an unknown signal"
+        warn "TestReportKit: RSpec was terminated by #{label} (signal #{signal_number}) before it finished — " \
+             "test results, coverage and profiler data may be missing or incomplete"
+        if signal_name == "KILL"
+          warn "TestReportKit: SIGKILL is most often the kernel's out-of-memory killer: check the memory limit " \
+               "of the CI runner, run fewer specs per shard, or set `config.branch_coverage = false`"
+        end
+        return 128 + signal_number
+      end
+
+      exit_status = status&.exitstatus
+      return exit_status if exit_status.is_a?(Integer)
+
+      warn "TestReportKit: RSpec's exit status could not be determined — treating the run as failed"
+      1
     end
 
     def compute_git_churn
@@ -198,6 +354,10 @@ module TestReportKit
       )
       return unless status.success?
 
+      # git prints raw path bytes when `core.quotePath` is off. Without a UTF-8 locale
+      # Ruby tags them US-ASCII, and a non-ASCII file name would then abort JSON generation.
+      output = output.to_s.dup.force_encoding(Encoding::UTF_8).scrub
+
       churn = Hash.new(0)
       output.each_line do |line|
         file = line.strip
@@ -207,7 +367,7 @@ module TestReportKit
 
       churn_path = File.join(@config.output_dir, "git_churn.json")
       FileUtils.mkdir_p(@config.output_dir)
-      File.write(churn_path, JSON.pretty_generate({ days: days, files: churn }))
+      write_json(churn_path, { days: days, files: churn })
     rescue Errno::ENOENT
       warn "TestReportKit: git not found — skipping churn"
     end
@@ -216,9 +376,18 @@ module TestReportKit
       loader = DataLoader.new(config: @config).load_all
 
       diff_coverage = nil
+      @diff_coverage_unavailable_reason = nil
       if loader.simplecov_data
         dc = DiffCoverage.new(coverage_data: loader.simplecov_data, config: @config)
         diff_coverage = dc.call
+        # A nil diff is ambiguous on its own. `unavailable_reason` tells "nothing to
+        # gate" (nil: on the base branch itself, no changed application code) apart from
+        # "the diff could not be computed" (a String: unresolvable base ref, failing
+        # git) — #check_thresholds fails the diff gate on the latter. Guarded so the
+        # runner also works with a DiffCoverage that does not expose the method.
+        @diff_coverage_unavailable_reason = presence(dc.unavailable_reason) if dc.respond_to?(:unavailable_reason)
+      else
+        @diff_coverage_unavailable_reason = "no coverage data was found"
       end
 
       metrics = MetricsCalculator.new(
@@ -261,27 +430,17 @@ module TestReportKit
 
     # ── Resource usage ──
 
-    def save_resource_usage(start_cpu, end_cpu)
+    # `peak_memory_mb` is the RSpec child's peak RSS as sampled by PeakMemorySampler,
+    # or nil (JSON null) when no sample could be taken. It is deliberately never the
+    # RSS of this process: the runner's own memory says nothing about the test run.
+    def save_resource_usage(start_cpu, end_cpu, peak_memory_mb)
       usage = {
-        peak_memory_mb: current_rss_mb,
+        peak_memory_mb: peak_memory_mb,
         cpu_user_seconds: (end_cpu.cutime - start_cpu.cutime + end_cpu.utime - start_cpu.utime).round(1),
         cpu_system_seconds: (end_cpu.cstime - start_cpu.cstime + end_cpu.stime - start_cpu.stime).round(1)
       }
 
-      path = File.join(@config.output_dir, "resource_usage.json")
-      File.write(path, JSON.pretty_generate(usage))
-    rescue StandardError => e
-      warn "TestReportKit: #{e.message}"
-      nil
-    end
-
-    def current_rss_mb
-      if File.exist?("/proc/self/status")
-        match = File.read("/proc/self/status").match(/VmRSS:\s+(\d+)/)
-        match ? match[1].to_i / 1024 : nil
-      else
-        `ps -o rss= -p #{Process.pid}`.strip.to_i / 1024
-      end
+      write_json(File.join(@config.output_dir, "resource_usage.json"), usage)
     rescue StandardError => e
       warn "TestReportKit: #{e.message}"
       nil
@@ -289,21 +448,43 @@ module TestReportKit
 
     # ── Helpers ──
 
+    # Everything this class reads is UTF-8 (or meant to be). The encoding is explicit
+    # because CI containers often run without a UTF-8 locale, in which case Ruby's
+    # default external encoding is US-ASCII and the first non-ASCII byte — test-prof
+    # prints an en dash — makes regexes raise. Captured test output can contain
+    # anything a spec printed, so invalid bytes are replaced rather than trusted.
+    def read_text(path)
+      File.read(path, encoding: "UTF-8").scrub
+    end
+
+    def write_text(path, content)
+      File.write(path, content, encoding: "UTF-8")
+    end
+
+    def write_json(path, data)
+      write_text(path, JSON.pretty_generate(data))
+    end
+
+    def presence(value)
+      text = value.to_s.strip
+      text.empty? ? nil : text
+    end
+
     def split_profiler_output(log_path)
       return unless File.exist?(log_path)
 
-      content = File.read(log_path)
+      content = read_text(log_path)
 
       # test-prof prefixes its own output with "[TEST PROF INFO] " — match optionally so
       # both raw RSpec stdout and test-prof-tagged stdout split into the same sections.
       tp_prefix = '(?:\[TEST PROF INFO\] )?'
 
       if (match = content.match(/#{tp_prefix}EventProf results for .+?(?=\n\n#{tp_prefix}RSpecDissect|\n\nFinished in|\n\n\d+ examples|\z)/m))
-        File.write(File.join(@config.output_dir, "event_prof_output.txt"), match[0])
+        write_text(File.join(@config.output_dir, "event_prof_output.txt"), match[0])
       end
 
       if (match = content.match(/#{tp_prefix}RSpecDissect report.+?(?=\n\n#{tp_prefix}EventProf|\n\nFinished in|\n\n\d+ examples|\z)/m))
-        File.write(File.join(@config.output_dir, "rspec_dissect_output.txt"), match[0])
+        write_text(File.join(@config.output_dir, "rspec_dissect_output.txt"), match[0])
       end
     end
 
@@ -320,7 +501,7 @@ module TestReportKit
     def parse_event_prof_text(text_path)
       return unless text_path && File.exist?(text_path)
 
-      content = strip_ansi(File.read(text_path))
+      content = strip_ansi(read_text(text_path))
       event_match = content.match(/EventProf results for (.+)/)
       total_match = content.match(/Total time: ([\d:.]+) of ([\d:.]+) \(([\d.]+)%\)/)
       events_match = content.match(/Total events: (\d+)/)
@@ -344,14 +525,14 @@ module TestReportKit
       }
 
       json_path = File.join(@config.output_dir, "event_prof.json")
-      File.write(json_path, JSON.pretty_generate(result))
+      write_json(json_path, result)
       puts "TestReportKit: Parsed EventProf → #{json_path}"
     end
 
     def parse_rspec_dissect_text(text_path)
       return unless text_path && File.exist?(text_path)
 
-      content = strip_ansi(File.read(text_path))
+      content = strip_ansi(read_text(text_path))
       total_match = content.match(/Total time: ([\d:.]+)/)
 
       suites = []
@@ -387,7 +568,7 @@ module TestReportKit
 
       result = { "total_time" => total_match&.[](1), "suites" => suites }
       json_path = File.join(@config.output_dir, "rspec_dissect.json")
-      File.write(json_path, JSON.pretty_generate(result))
+      write_json(json_path, result)
       puts "TestReportKit: Parsed RSpecDissect → #{json_path}"
     end
 
@@ -408,19 +589,33 @@ module TestReportKit
     end
 
     def simplecov_init_content
-      # Signals to host code (e.g. spec/rails_helper.rb) that TestReportKit is driving
-      # SimpleCov; the host can read TEST_REPORT_KIT_SIMPLECOV to skip its own
-      # SimpleCov.start and avoid resetting our formatters / command_name.
+      # TEST_REPORT_KIT_SIMPLECOV signals to host code (e.g. spec/rails_helper.rb) that
+      # TestReportKit is driving SimpleCov; the host reads it to skip its own
+      # SimpleCov.start and avoid resetting our formatters / command_name. The runner
+      # also exports it to the RSpec child (see #rspec_invocation), which loads this
+      # file before RSpec starts; it is set here too so the init still works if it is
+      # required some other way.
+      #
+      # Branch coverage is what `config.branch_coverage` controls: Ruby's Coverage
+      # cannot have it switched on once it is running, and it costs memory, so it is
+      # decided here, at the single place where coverage is started.
+      branch_coverage =
+        if @config.branch_coverage
+          "enable_coverage :branch"
+        else
+          "# Branch coverage is off (TestReportKit `config.branch_coverage = false`)"
+        end
+
       <<~RUBY
         # Auto-generated by TestReportKit — do not edit
-        require 'simplecov'
-
         ENV['TEST_REPORT_KIT_SIMPLECOV'] = '1'
+
+        require 'simplecov'
 
         SimpleCov.command_name "RSpec-\#{ENV['TEST_ENV_NUMBER'] || 0}" if ENV['TEST_ENV_NUMBER']
 
         SimpleCov.start 'rails' do
-          enable_coverage :branch
+          #{branch_coverage}
 
           add_filter '/spec/'
           add_filter '/config/'
@@ -443,6 +638,118 @@ module TestReportKit
           # rake task's exit code reflects the gem's gate, not SimpleCov's own check.
         end
       RUBY
+    end
+
+    # Tracks the peak resident memory (RSS) of ANOTHER process — the RSpec child —
+    # from a background thread, because nothing Ruby exposes reports a child's peak
+    # memory after it has exited.
+    #
+    # On Linux each sample reads `VmHWM` from /proc/<pid>/status: the kernel's own
+    # high-water mark, so a spike between two samples is still caught by the next
+    # one (`VmRSS` is the fallback). Elsewhere it asks `ps` for the current RSS, which
+    # can miss a spike shorter than the interval. Either way only what happens after
+    # the last sample of a dying process is lost.
+    #
+    # Sampling is best effort and must never disturb the run: every failure is
+    # swallowed and simply means "no sample"; #stop returns nil if none was taken.
+    class PeakMemorySampler
+      PROCFS_INTERVAL = 0.2 # seconds; a /proc read costs microseconds
+      PS_INTERVAL     = 0.5 # seconds; each sample spawns a `ps`
+      STOP_TIMEOUT    = 2   # seconds to wait for the thread before giving up on it
+
+      def initialize(pid, interval: nil)
+        @pid = pid
+        @procfs = File.exist?("/proc/self/status")
+        @interval = interval || (@procfs ? PROCFS_INTERVAL : PS_INTERVAL)
+        @peak_kb = nil
+        @stopped = false
+        @unavailable = false
+        @mutex = Mutex.new
+        @wakeup = ConditionVariable.new
+        @thread = nil
+      end
+
+      def start
+        @thread ||= Thread.new { sample_until_stopped }
+        @thread.report_on_exception = false
+        self
+      rescue StandardError
+        self
+      end
+
+      # Stops sampling and returns the peak in megabytes (Integer), or nil when the
+      # process could not be sampled even once. Safe to call more than once.
+      def stop
+        @mutex.synchronize do
+          @stopped = true
+          @wakeup.broadcast
+        end
+        thread = @thread
+        thread.kill if thread && !thread.join(STOP_TIMEOUT)
+        peak_mb
+      rescue StandardError
+        nil
+      end
+
+      def peak_mb
+        peak_kb = @mutex.synchronize { @peak_kb }
+        peak_kb && (peak_kb / 1024.0).round
+      end
+
+      private
+
+      def sample_until_stopped
+        loop do
+          record(take_sample)
+          break if wait_for_stop
+        end
+        record(take_sample) # one last look, in case the process outlived its output
+      rescue StandardError
+        nil
+      end
+
+      # Sleeps for the interval, waking up at once when #stop is called.
+      def wait_for_stop
+        @mutex.synchronize do
+          @wakeup.wait(@mutex, @interval) unless @stopped
+          @stopped
+        end
+      end
+
+      def record(sample)
+        return unless sample.is_a?(Integer) && sample.positive?
+
+        @mutex.synchronize { @peak_kb = sample if @peak_kb.nil? || sample > @peak_kb }
+      end
+
+      def take_sample
+        return nil if @unavailable
+
+        sample_kb
+      rescue StandardError
+        nil
+      end
+
+      def sample_kb
+        @procfs ? procfs_peak_kb : ps_rss_kb
+      end
+
+      # Read as bytes: the file also carries the process name, which need not be
+      # valid in any encoding. A zombie (exited, not yet reaped) has no Vm* lines.
+      def procfs_peak_kb
+        status = File.binread("/proc/#{@pid}/status")
+        (status[/^VmHWM:\s+(\d+)/, 1] || status[/^VmRSS:\s+(\d+)/, 1])&.to_i
+      rescue SystemCallError
+        nil # the process is gone
+      end
+
+      def ps_rss_kb
+        output, status = Open3.capture2("ps", "-o", "rss=", "-p", @pid.to_s, err: File::NULL)
+        status.success? ? output[/\d+/]&.to_i : nil
+      rescue Errno::ENOENT
+        @unavailable = true # no `ps` here: stop spawning attempts for the rest of the run
+        nil
+      end
     end
   end
 end

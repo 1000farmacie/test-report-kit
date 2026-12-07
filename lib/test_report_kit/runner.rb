@@ -242,11 +242,19 @@ module TestReportKit
       rspec_args = []
       rspec_args += ENV["TEST_REPORT_SPECS"].split if ENV["TEST_REPORT_SPECS"]
       rspec_args += ["--format", "json", "--out", File.join(@config.output_dir, "rspec_results.json")]
-      # Don't add `--format progress` here. RSpec's default formatter is already `progress`
-      # when no formatter is configured, and adding another explicit one stacks on top of any
-      # formatter the host project configures (e.g. Fuubar in `RSpec.configure`), which makes
-      # the captured `test_output.log` contain every line twice and breaks profiler parsing
-      # downstream because section boundaries get duplicated.
+      # That JSON formatter is the only one RSpec gets from here, and it writes to a file.
+      # RSpec adds its default `progress` formatter only when no formatter at all was
+      # given, and a `--format` line in the project's `.rspec` is replaced by the
+      # command-line one, not added to it. So the console and `test_output.log` show
+      # example progress and failures only if the host brings a formatter another way:
+      # one added in `RSpec.configure`, which RSpec keeps next to this one, or a
+      # `--format` in `SPEC_OPTS`. RSpec reads `SPEC_OPTS` after the command line, so a
+      # formatter there replaces this one and `rspec_results.json` is not written.
+      # `--format progress` is not added here all the same: it would stack on a formatter
+      # from `RSpec.configure` (Fuubar, documentation). The two then write to the console
+      # at once and RSpec's closing summary is printed twice, which duplicates the
+      # `Finished in` / `N examples` lines #split_profiler_output cuts the profiler
+      # sections at.
 
       if coverage && @simplecov_init_path
         # Our generated init must run before ANYTHING of the host's is loaded. RSpec
@@ -349,13 +357,18 @@ module TestReportKit
         warn "TestReportKit: churn_days must be an integer, got #{@config.churn_days.inspect} — skipping churn"
         return
       end
+      # core.quotePath=false: by default git lists a path that has non-ASCII bytes as a
+      # quoted, octal-escaped string (`"app/models/caff\303\250.rb"`, quotes included).
+      # Churn is looked up by the path coverage reports, so such a file would always
+      # show a churn of 0. `-c` on the command line overrides every configuration file.
       output, _stderr, status = Open3.capture3(
-        "git", "log", "--since=#{days} days", "--name-only", "--pretty=format:"
+        "git", "-c", "core.quotePath=false",
+        "log", "--since=#{days} days", "--name-only", "--pretty=format:"
       )
       return unless status.success?
 
-      # git prints raw path bytes when `core.quotePath` is off. Without a UTF-8 locale
-      # Ruby tags them US-ASCII, and a non-ASCII file name would then abort JSON generation.
+      # git then prints the path's own bytes. Without a UTF-8 locale Ruby tags them
+      # US-ASCII, and a non-ASCII file name would abort JSON generation.
       output = output.to_s.dup.force_encoding(Encoding::UTF_8).scrub
 
       churn = Hash.new(0)
@@ -401,15 +414,12 @@ module TestReportKit
         config: @config
       ).call
 
-      md_exporter = MarkdownExporter.new(
-        metrics: metrics,
-        diff_coverage: diff_coverage,
-        config: @config
-      )
+      md_exporter = report_writer(MarkdownExporter, metrics: metrics, diff_coverage: diff_coverage, config: @config)
       markdown_content = md_exporter.build
       md_path = md_exporter.export
 
-      report_path = Generator.new(
+      report_path = report_writer(
+        Generator,
         metrics: metrics,
         diff_coverage: diff_coverage,
         data_loader: loader,
@@ -417,15 +427,29 @@ module TestReportKit
         markdown_content: markdown_content
       ).generate
 
-      summary_path = SummaryExporter.new(
-        metrics: metrics,
-        diff_coverage: diff_coverage,
-        config: @config
-      ).export
+      summary_path = report_writer(SummaryExporter, metrics: metrics, diff_coverage: diff_coverage, config: @config).export
 
       puts "TestReportKit: Dashboard → #{report_path}"
       puts "TestReportKit: Summary  → #{summary_path}"
       puts "TestReportKit: Markdown → #{md_path}"
+    end
+
+    # Builds one of the report writers, telling it why diff coverage is unavailable.
+    # The keyword is left out for a class whose constructor does not declare it:
+    # works with exporters that do not take the keyword.
+    def report_writer(writer_class, **arguments)
+      if writer_class.instance_method(:initialize).parameters.include?(%i[key diff_unavailable_reason])
+        arguments[:diff_unavailable_reason] = reported_diff_unavailable_reason
+      end
+      writer_class.new(**arguments)
+    end
+
+    # What the report says about a missing diff coverage: the reason the gate uses,
+    # except after a :profile run. Coverage is not collected there on purpose, so
+    # "no coverage data was found" — or a remark about coverage left over from an
+    # earlier run — would only be noise in a profiling report.
+    def reported_diff_unavailable_reason
+      @mode == :profile ? nil : @diff_coverage_unavailable_reason
     end
 
     # ── Resource usage ──
@@ -614,24 +638,31 @@ module TestReportKit
 
         SimpleCov.command_name "RSpec-\#{ENV['TEST_ENV_NUMBER'] || 0}" if ENV['TEST_ENV_NUMBER']
 
+        # SimpleCov 1.0 renamed `add_filter` / `add_group` to `skip` / `group` and prints
+        # a deprecation warning for every call of an old name; SimpleCov 0.x has the old
+        # names only. SimpleCov itself is asked which names it has, and receives the
+        # calls, because inside the `start` block of 0.x `self` is a DSL proxy.
+        skip_files   = SimpleCov.method(SimpleCov.respond_to?(:skip) ? :skip : :add_filter)
+        define_group = SimpleCov.method(SimpleCov.respond_to?(:group) ? :group : :add_group)
+
         SimpleCov.start 'rails' do
           #{branch_coverage}
 
-          add_filter '/spec/'
-          add_filter '/config/'
-          add_filter '/db/'
-          add_filter '/vendor/'
+          skip_files.call '/spec/'
+          skip_files.call '/config/'
+          skip_files.call '/db/'
+          skip_files.call '/vendor/'
 
-          add_group 'Models', 'app/models'
-          add_group 'Controllers', 'app/controllers'
-          add_group 'Services', 'app/services'
-          add_group 'Jobs', 'app/jobs'
-          add_group 'Mailers', 'app/mailers'
-          add_group 'Serializers', 'app/serializers'
+          define_group.call 'Models', 'app/models'
+          define_group.call 'Controllers', 'app/controllers'
+          define_group.call 'Services', 'app/services'
+          define_group.call 'Jobs', 'app/jobs'
+          define_group.call 'Mailers', 'app/mailers'
+          define_group.call 'Serializers', 'app/serializers'
 
-          # SimpleCov 0.21+ writes coverage/.resultset.json natively (via
-          # simplecov_json_formatter, a transitive dep). DataLoader and ParallelMerger
-          # read that file, so an explicit JSON formatter is not required.
+          # SimpleCov stores the run's result in coverage/.resultset.json itself (its
+          # result merging, on by default), whichever formatter is set. DataLoader and
+          # ParallelMerger read that file, so no JSON formatter is needed.
           formatter SimpleCov::Formatter::HTMLFormatter
 
           # Threshold gating is handled by TestReportKit (`fail_on_coverage` config) so the

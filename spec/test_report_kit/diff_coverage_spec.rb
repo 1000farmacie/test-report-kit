@@ -94,6 +94,26 @@ RSpec.describe TestReportKit::DiffCoverage do
       result = diff_coverage.parse_git_diff(patch_delete)
       expect(result).to be_empty
     end
+
+    it "does not add the lines of a file whose header it cannot read to the file before it" do
+      # git writes a path that has a double quote, a backslash or a control
+      # character in it as a quoted string, whatever core.quotePath says.
+      patch_quoted = <<~'PATCH'
+        diff --git a/app/models/order.rb b/app/models/order.rb
+        index aaa..bbb 100644
+        --- a/app/models/order.rb
+        +++ b/app/models/order.rb
+        @@ -2 +2 @@ class Order
+        diff --git "a/docs/note \"urgenti\".md" "b/docs/note \"urgenti\".md"
+        new file mode 100644
+        index 0000000..ccc
+        --- /dev/null
+        +++ "b/docs/note \"urgenti\".md"
+        @@ -0,0 +1,5 @@
+      PATCH
+
+      expect(diff_coverage.parse_git_diff(patch_quoted)).to eq("app/models/order.rb" => [2])
+    end
   end
 
   describe "#call" do
@@ -306,6 +326,15 @@ RSpec.describe TestReportKit::DiffCoverage do
       expect(diff_coverage.send(:resolve_base_ref)).to eq("abcdef012345")
     end
 
+    it "switches git's path quoting off for the diff, ahead of the subcommand" do
+      allow(Open3).to receive(:capture3).and_return(["abcdef0123456789\n", "", git_status(true)])
+
+      diff_coverage.send(:run_git_diff)
+
+      expect(Open3).to have_received(:capture3)
+        .with("git", "-c", "core.quotePath=false", "diff", "abcdef012345...HEAD", any_args)
+    end
+
     it "returns nil rather than raising when git is absent" do
       allow(Open3).to receive(:capture3).and_raise(Errno::ENOENT)
       expect(diff_coverage.send(:git_capture, "rev-parse", "HEAD")).to be_nil
@@ -320,6 +349,13 @@ RSpec.describe TestReportKit::DiffCoverage do
 
   def git_status(success)
     instance_double(Process::Status, success?: success)
+  end
+
+  # The arguments of a stubbed git call from its subcommand on: `-c key=value`
+  # pairs come before the subcommand.
+  def without_git_options(arguments)
+    arguments = arguments.drop(2) while arguments.first == "-c"
+    arguments
   end
 
   # Runs the example as if no UTF-8 locale were set (Ruby then reads files and
@@ -343,7 +379,8 @@ RSpec.describe TestReportKit::DiffCoverage do
     # Keyed by subcommand, or by the whole argument list where two calls of the
     # same subcommand must answer differently.
     def stub_git(responses)
-      allow(Open3).to receive(:capture3) do |_git, subcommand, *args|
+      allow(Open3).to receive(:capture3) do |_git, *arguments|
+        subcommand, *args = without_git_options(arguments)
         stdout, stderr, success = responses.fetch([subcommand, *args]) { responses.fetch(subcommand) }
         [stdout, stderr, git_status(success)]
       end
@@ -654,6 +691,99 @@ RSpec.describe TestReportKit::DiffCoverage do
     ensure
       FileUtils.rm_rf(checkout) if checkout
     end
+
+    # By default (core.quotePath) git writes a path that has non-ASCII bytes as a
+    # quoted, octal-escaped string: `diff --git "a/app/models/caff\303\250.rb" ...`.
+    context "with file names that are not plain ASCII words" do
+      let(:accented_path) { File.join(repo, "app/models/caffè.rb") }
+      let(:spaced_path) { File.join(repo, "app/models/orario apertura.rb") }
+      let(:city_source) { "class Citta\n  def nome\n    'Roma'\n  end\n\n  def cap\n    '00100'\n  end\nend\n" }
+      let(:repo_coverage) do
+        {
+          accented_path => { "lines" => [1, 1, 0, nil, nil] },
+          spaced_path => { "lines" => [1, nil] },
+          File.join(repo, "app/models/citta.rb") => { "lines" => [1, 1, 1, nil, nil, 1, 0, nil, nil] }
+        }
+      end
+      let(:result) { Dir.chdir(repo) { repo_diff_coverage.call } }
+      let(:files_by_path) { result.files.to_h { |file| [file.path, file] } }
+
+      before do
+        # Set in the repository so the examples mean the same whatever the git
+        # configuration of the machine running them says.
+        git!("config", "core.quotePath", "true")
+
+        git!("checkout", "--quiet", "main")
+        File.write(File.join(repo, "app/models/città.rb"), city_source, encoding: "UTF-8")
+        git!("add", "-A")
+        git!("commit", "--quiet", "-m", "base with a non-ASCII file name")
+
+        git!("checkout", "--quiet", "-B", "feature", "main")
+        File.write(accented_path, "class Caffe\n  def ristretto?\n    false\n  end\nend\n", encoding: "UTF-8")
+        File.write(spaced_path, "class OrarioApertura\nend\n", encoding: "UTF-8")
+        # Renamed to an ASCII name: only the old side of the header is quoted.
+        git!("mv", "app/models/città.rb", "app/models/citta.rb")
+        File.write(File.join(repo, "app/models/citta.rb"), city_source.sub("00100", "00199"), encoding: "UTF-8")
+        git!("add", "-A")
+        git!("commit", "--quiet", "-m", "feature with non-ASCII, spaced and renamed files")
+      end
+
+      it "counts a changed file whose name has non-ASCII characters", :aggregate_failures do
+        accented = files_by_path.fetch("app/models/caffè.rb")
+
+        expect(accented.not_loaded).to be false
+        expect(accented.covered_lines).to eq([1, 2])
+        expect(accented.uncovered_lines).to eq([3])
+        expect(accented.uncovered_content).to include({ type: :uncovered, line: 3, content: "    false" })
+        expect(repo_diff_coverage.unavailable_reason).to be_nil
+      end
+
+      it "counts it when the locale is not UTF-8 too", :aggregate_failures do
+        accented = with_default_external(Encoding::US_ASCII) { files_by_path.fetch("app/models/caffè.rb") }
+
+        expect(accented.path.encoding).to eq(Encoding::UTF_8)
+        expect(accented.not_loaded).to be false
+        expect(accented.covered_lines).to eq([1, 2])
+        expect(accented.uncovered_lines).to eq([3])
+      end
+
+      it "counts a file renamed from a non-ASCII name under its new name", :aggregate_failures do
+        renamed = files_by_path.fetch("app/models/citta.rb")
+
+        expect(renamed.changed_lines).to eq([7])
+        expect(renamed.uncovered_lines).to eq([7])
+        expect(files_by_path).not_to have_key("app/models/città.rb")
+      end
+
+      it "keeps counting a file whose name has a space", :aggregate_failures do
+        expect(files_by_path.fetch("app/models/orario apertura.rb").covered_lines).to eq([1])
+        expect(files_by_path.keys).to contain_exactly(
+          "app/models/caffè.rb", "app/models/citta.rb", "app/models/orario apertura.rb"
+        )
+        expect(result.diff_coverage_pct).to eq(60.0)
+      end
+
+      context "next to files whose names git quotes whatever core.quotePath says" do
+        before do
+          # In diff order the first comes right after citta.rb and the second after
+          # every file under app/.
+          File.write(File.join(repo, "app/models/orario \"ridotto\".rb"), "class OrarioRidotto\n  APERTO = false\nend\n")
+          FileUtils.mkdir_p(File.join(repo, "docs"))
+          File.write(File.join(repo, "docs/note \\urgenti.md"), "uno\ndue\ntre\n")
+          git!("add", "-A")
+          git!("commit", "--quiet", "-m", "feature with a double quote and a backslash in file names")
+        end
+
+        it "does not add their changed lines to the file before them", :aggregate_failures do
+          expect(files_by_path.fetch("app/models/citta.rb").changed_lines).to eq([7])
+          expect(files_by_path.fetch("app/models/orario apertura.rb").changed_lines).to eq([1, 2])
+          expect(files_by_path.keys).to contain_exactly(
+            "app/models/caffè.rb", "app/models/citta.rb", "app/models/orario apertura.rb"
+          )
+          expect(result.diff_coverage_pct).to eq(60.0)
+        end
+      end
+    end
   end
 
   describe "encoding" do
@@ -679,8 +809,8 @@ RSpec.describe TestReportKit::DiffCoverage do
     end
 
     def stub_diff(diff_text)
-      allow(Open3).to receive(:capture3) do |_git, subcommand, *_args|
-        [subcommand == "diff" ? diff_text : "abcdef0123456789\n", "", git_status(true)]
+      allow(Open3).to receive(:capture3) do |_git, *arguments|
+        [without_git_options(arguments).first == "diff" ? diff_text : "abcdef0123456789\n", "", git_status(true)]
       end
     end
 

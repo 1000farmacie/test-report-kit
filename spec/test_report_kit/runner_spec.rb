@@ -5,6 +5,7 @@ require "test_report_kit/runner"
 require "tmpdir"
 require "fileutils"
 require "json"
+require "open3"
 require "rbconfig"
 require "stringio"
 
@@ -261,7 +262,7 @@ RSpec.describe TestReportKit::Runner do
 
     it "passes churn_days as a coerced integer in argv form" do
       expect(Open3).to receive(:capture3)
-        .with("git", "log", "--since=90 days", "--name-only", "--pretty=format:")
+        .with("git", "-c", "core.quotePath=false", "log", "--since=90 days", "--name-only", "--pretty=format:")
         .and_return(["app/models/order.rb\napp/models/order.rb\n", "", ok_status])
 
       runner.send(:compute_git_churn)
@@ -274,7 +275,7 @@ RSpec.describe TestReportKit::Runner do
     it "coerces a numeric string rather than interpolating it" do
       config.churn_days = "30"
       expect(Open3).to receive(:capture3)
-        .with("git", "log", "--since=30 days", "--name-only", "--pretty=format:")
+        .with("git", "-c", "core.quotePath=false", "log", "--since=30 days", "--name-only", "--pretty=format:")
         .and_return(["", "", ok_status])
 
       runner.send(:compute_git_churn)
@@ -283,7 +284,7 @@ RSpec.describe TestReportKit::Runner do
     it "parses a zero-padded string as base 10 rather than rejecting it as octal" do
       config.churn_days = "08"
       expect(Open3).to receive(:capture3)
-        .with("git", "log", "--since=8 days", "--name-only", "--pretty=format:")
+        .with("git", "-c", "core.quotePath=false", "log", "--since=8 days", "--name-only", "--pretty=format:")
         .and_return(["", "", ok_status])
 
       runner.send(:compute_git_churn)
@@ -309,6 +310,59 @@ RSpec.describe TestReportKit::Runner do
 
       expect { runner.send(:compute_git_churn) }
         .to output(/git not found/).to_stderr
+    end
+  end
+
+  describe "#compute_git_churn against a real git repository" do
+    let(:runner) { described_class.new(config, mode: :full) }
+    let(:repo) { Dir.mktmpdir("trk-churn-") }
+    let(:hermetic_env) do
+      { "GIT_CONFIG_GLOBAL" => File::NULL, "GIT_CONFIG_SYSTEM" => File::NULL, "GIT_CONFIG_NOSYSTEM" => "1" }
+    end
+    let(:churn) do
+      Dir.chdir(repo) { runner.send(:compute_git_churn) }
+      read_json(File.join(config.output_dir, "git_churn.json"))["files"]
+    end
+
+    def git!(*args)
+      output, status = Open3.capture2e(
+        hermetic_env, "git", "-c", "user.name=Spec", "-c", "user.email=spec@example.com",
+        "-c", "commit.gpgsign=false", *args, chdir: repo
+      )
+      raise "git #{args.join(' ')} failed: #{output}" unless status.success?
+
+      output
+    end
+
+    def commit_file(relative_path, content)
+      path = File.join(repo, relative_path)
+      FileUtils.mkdir_p(File.dirname(path))
+      File.write(path, content, encoding: "UTF-8")
+      git!("add", "-A")
+      git!("commit", "--quiet", "-m", "change #{File.basename(relative_path, '.rb')}")
+    end
+
+    before do
+      skip "git is not available" unless system("git", "--version", out: File::NULL, err: File::NULL)
+
+      git!("init", "--quiet")
+      # By default (core.quotePath) git lists a path that has non-ASCII bytes as a
+      # quoted, octal-escaped string: "app/models/caff\303\250.rb", quotes included.
+      # Set in the repository so the examples mean the same on every machine.
+      git!("config", "core.quotePath", "true")
+      commit_file("app/models/caffè.rb", "class Caffe\nend\n")
+      commit_file("app/models/caffè.rb", "class Caffe\n  RISTRETTO = true\nend\n")
+      commit_file("app/models/orario apertura.rb", "class OrarioApertura\nend\n")
+    end
+
+    after { FileUtils.rm_rf(repo) }
+
+    it "counts a file whose name has non-ASCII characters under the path coverage knows it by" do
+      expect(churn).to eq("app/models/caffè.rb" => 2, "app/models/orario apertura.rb" => 1)
+    end
+
+    it "does so when the locale is not UTF-8 too" do
+      expect(with_ascii_default_external { churn }).to eq("app/models/caffè.rb" => 2, "app/models/orario apertura.rb" => 1)
     end
   end
 
@@ -409,6 +463,105 @@ RSpec.describe TestReportKit::Runner do
       content = generated_init
       expect(content).to include("SimpleCov.start 'rails'")
       expect(content).not_to include("enable_coverage")
+    end
+
+    # The gem's own bundle has no simplecov, so the init is run in a child Ruby
+    # against a stand-in that has one SimpleCov generation's method names and
+    # records the calls it receives.
+    context "when it is loaded" do
+      let(:expected_filters) { %w[/spec/ /config/ /db/ /vendor/] }
+      let(:expected_groups) do
+        [%w[Models app/models], %w[Controllers app/controllers], %w[Services app/services],
+         %w[Jobs app/jobs], %w[Mailers app/mailers], %w[Serializers app/serializers]]
+      end
+
+      # `start` runs its block the way that generation does: 1.x with SimpleCov as
+      # `self`, 0.x (through Docile) with a proxy that forwards to SimpleCov.
+      def stand_in_simplecov(generation_methods)
+        <<~RUBY
+          require "json"
+
+          module SimpleCov
+            CALLS = []
+
+            module Formatter
+              class HTMLFormatter; end
+            end
+
+            class DslProxy < BasicObject
+              def initialize(receiver) = @receiver = receiver
+              def method_missing(name, *args, &block) = @receiver.__send__(name, *args, &block)
+            end
+
+            class << self
+              def command_name(name) = CALLS << ["command_name", name]
+              def enable_coverage(criterion) = CALLS << ["enable_coverage", criterion.to_s]
+              def formatter(formatter) = CALLS << ["formatter", formatter.name]
+
+          #{generation_methods}
+            end
+          end
+
+          at_exit { File.write(ENV.fetch("CALLS_PATH"), JSON.generate(SimpleCov::CALLS)) }
+        RUBY
+      end
+
+      let(:simplecov_with_old_names_only) do
+        stand_in_simplecov(<<~RUBY)
+          def start(profile, &block) = (CALLS << ["start", profile]; DslProxy.new(self).instance_exec(&block))
+          def add_filter(filter) = CALLS << ["add_filter", filter]
+          def add_group(name, filter) = CALLS << ["add_group", name, filter]
+        RUBY
+      end
+
+      let(:simplecov_with_renamed_methods) do
+        stand_in_simplecov(<<~RUBY)
+          def start(profile, &block) = (CALLS << ["start", profile]; instance_exec(&block))
+          def skip(filter) = CALLS << ["skip", filter]
+          def group(name, filter) = CALLS << ["group", name, filter]
+          def add_filter(filter) = (warn "[DEPRECATION] `SimpleCov.add_filter` is deprecated."; skip(filter))
+          def add_group(name, filter) = (warn "[DEPRECATION] `SimpleCov.add_group` is deprecated."; group(name, filter))
+        RUBY
+      end
+
+      # Returns [calls the stand-in recorded, the child's stderr].
+      def load_generated_init(stand_in)
+        generated_init
+        write_project_file("stand_in/simplecov.rb", stand_in)
+        calls_path = File.join(tmpdir, "simplecov_calls.json")
+
+        _stdout, stderr, status = Open3.capture3(
+          { "CALLS_PATH" => calls_path, "TEST_ENV_NUMBER" => "3" },
+          RbConfig.ruby, "-I", File.join(tmpdir, "stand_in"), runner.instance_variable_get(:@simplecov_init_path)
+        )
+        raise "the generated init failed to load: #{stderr}" unless status.success?
+
+        [read_json(calls_path), stderr]
+      end
+
+      it "uses skip / group where SimpleCov has them, so SimpleCov 1.x prints no deprecation warnings", :aggregate_failures do
+        calls, stderr = load_generated_init(simplecov_with_renamed_methods)
+
+        expect(stderr).not_to include("DEPRECATION")
+        expect(calls.select { |name, *| name == "skip" }).to eq(expected_filters.map { |filter| ["skip", filter] })
+        expect(calls.select { |name, *| name == "group" }).to eq(expected_groups.map { |group| ["group", *group] })
+      end
+
+      it "uses add_filter / add_group on a SimpleCov that only has those (0.x)", :aggregate_failures do
+        calls, = load_generated_init(simplecov_with_old_names_only)
+
+        expect(calls.select { |name, *| name == "add_filter" }).to eq(expected_filters.map { |filter| ["add_filter", filter] })
+        expect(calls.select { |name, *| name == "add_group" }).to eq(expected_groups.map { |group| ["add_group", *group] })
+      end
+
+      it "keeps starting the rails profile with branch coverage, the HTML formatter and the shard's command name" do
+        calls, = load_generated_init(simplecov_with_old_names_only)
+
+        expect(calls).to include(
+          ["command_name", "RSpec-3"], %w[start rails], %w[enable_coverage branch],
+          ["formatter", "SimpleCov::Formatter::HTMLFormatter"]
+        )
+      end
     end
   end
 
@@ -1061,6 +1214,128 @@ RSpec.describe TestReportKit::Runner do
 
       expect(exit_code).to eq(137)
       expect(stderr).to be_empty
+    end
+  end
+
+  describe "telling the report writers why diff coverage is unavailable" do
+    let(:received) { {} }
+    let(:missing_base_reason) do
+      'base branch "main" was not found locally or as origin/main (shallow or single-branch clone?)'
+    end
+
+    # Stands in for MarkdownExporter, Generator or SummaryExporter. Its constructor is
+    # as strict about keywords as theirs and records what it got for
+    # `diff_unavailable_reason:`, so "passed nil" and "not passed" can be told apart.
+    def report_writer(role, takes_reason:)
+      received = self.received
+      writer = Class.new do
+        def build = "# report"
+        def export = "exported"
+        def generate = "generated"
+      end
+      if takes_reason
+        writer.define_method(:initialize) do |metrics:, diff_coverage:, config:, data_loader: nil, markdown_content: nil,
+                                              diff_unavailable_reason: :not_passed|
+          received[role] = diff_unavailable_reason
+        end
+      else
+        writer.define_method(:initialize) do |metrics:, diff_coverage:, config:, data_loader: nil, markdown_content: nil|
+          received[role] = :keyword_not_taken
+        end
+      end
+      writer
+    end
+
+    def stub_report_writers(takes_reason: true)
+      stub_const("TestReportKit::MarkdownExporter", report_writer(:markdown, takes_reason: takes_reason))
+      stub_const("TestReportKit::Generator", report_writer(:dashboard, takes_reason: takes_reason))
+      stub_const("TestReportKit::SummaryExporter", report_writer(:summary, takes_reason: takes_reason))
+    end
+
+    def install_coverage_fixture
+      copy_fixture("simplecov_resultset.json", File.join(tmpdir, "coverage/.resultset.json"))
+    end
+
+    def generate_report(mode)
+      capture_io { described_class.new(config, mode: mode).send(:generate_report) }
+    end
+
+    it "passes the reason to the Markdown exporter, the dashboard generator and the summary exporter" do
+      stub_report_writers
+      install_coverage_fixture
+      stub_diff_coverage(unavailable_reason: missing_base_reason)
+
+      generate_report(:generate)
+
+      expect(received).to eq(markdown: missing_base_reason, dashboard: missing_base_reason, summary: missing_base_reason)
+    end
+
+    it "passes nil when the diff was computed or there was nothing to diff" do
+      stub_report_writers
+      install_coverage_fixture
+      stub_diff_coverage(unavailable_reason: nil)
+
+      generate_report(:full)
+
+      expect(received).to eq(markdown: nil, dashboard: nil, summary: nil)
+    end
+
+    it "says so when there is no coverage data to compute it from" do
+      stub_report_writers
+
+      generate_report(:coverage)
+
+      expect(received.values.uniq).to eq(["no coverage data was found"])
+    end
+
+    it "passes nil in :profile mode, where coverage is not collected on purpose", :aggregate_failures do
+      stub_report_writers
+
+      generate_report(:profile)
+
+      expect(received).to eq(markdown: nil, dashboard: nil, summary: nil)
+
+      # Coverage left over from an earlier run is not this run's either.
+      install_coverage_fixture
+      stub_diff_coverage(unavailable_reason: missing_base_reason)
+
+      generate_report(:profile)
+
+      expect(received).to eq(markdown: nil, dashboard: nil, summary: nil)
+    end
+
+    it "works with report writers that do not take the keyword" do
+      stub_report_writers(takes_reason: false)
+      install_coverage_fixture
+      stub_diff_coverage(unavailable_reason: missing_base_reason)
+
+      expect { generate_report(:generate) }.not_to raise_error
+      expect(received.keys).to contain_exactly(:markdown, :dashboard, :summary)
+    end
+
+    # With the real writers. summary.json has the key only when SummaryExporter takes
+    # the keyword, and then it has to be the runner's reason, not a default.
+    it "does not lose the reason on the way to a summary.json that reports it" do
+      install_coverage_fixture
+      stub_diff_coverage(unavailable_reason: missing_base_reason)
+
+      generate_report(:generate)
+      summary = read_json(File.join(config.output_dir, "summary.json"))
+
+      expect(summary.fetch("diff_coverage_unavailable_reason", missing_base_reason)).to eq(missing_base_reason)
+    end
+
+    it "still fails the diff coverage gate with the reason" do
+      stub_report_writers
+      install_coverage_fixture
+      stub_diff_coverage(unavailable_reason: missing_base_reason)
+      config.fail_on_diff_coverage = true
+      File.write(File.join(FileUtils.mkdir_p(config.output_dir).first, "summary.json"), "{}", encoding: "UTF-8")
+
+      exit_code, _stdout, stderr = capture_io { described_class.new(config, mode: :generate).run! }
+
+      expect(exit_code).to eq(1)
+      expect(stderr).to include("Diff coverage gate failed").and include(missing_base_reason)
     end
   end
 

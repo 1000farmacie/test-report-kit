@@ -17,9 +17,10 @@ module TestReportKit
   class DiffCoverage
     include Text
 
-    HUNK_HEADER_RE = /^@@\s+-\d+(?:,\d+)?\s+\+(\d+)(?:,(\d+))?\s+@@/
-    DIFF_FILE_RE   = /^diff --git a\/.+ b\/(.+)$/
-    RUBY_APP_RE    = /\A(?:app|lib)\/.+\.rb\z/
+    HUNK_HEADER_RE     = /^@@\s+-\d+(?:,\d+)?\s+\+(\d+)(?:,(\d+))?\s+@@/
+    DIFF_HEADER_PREFIX = "diff --git "
+    DIFF_FILE_RE       = /^diff --git a\/.+ b\/(.+)$/
+    RUBY_APP_RE        = /\A(?:app|lib)\/.+\.rb\z/
 
     # `diff_base_branch` reaches git as an argument, so it is validated before use.
     # Git refname rules permit `;`, `|`, `&` and `$()` — and `${IFS}` sidesteps the
@@ -117,9 +118,12 @@ module TestReportKit
       current_file = nil
 
       utf8(diff_text).each_line do |line|
-        if (match = line.match(DIFF_FILE_RE))
-          candidate = match[1]
-          current_file = RUBY_APP_RE.match?(candidate) ? candidate : nil
+        if line.start_with?(DIFF_HEADER_PREFIX)
+          # Every header ends the file before it, including one DIFF_FILE_RE cannot
+          # read (see #run_git_diff for which). The hunks under such a header then
+          # belong to no file, rather than being counted as lines of the previous one.
+          candidate = line[DIFF_FILE_RE, 1]
+          current_file = candidate&.match?(RUBY_APP_RE) ? candidate : nil
         elsif current_file && (match = line.match(HUNK_HEADER_RE))
           start_line = match[1].to_i
           count = (match[2] || "1").to_i
@@ -257,7 +261,20 @@ module TestReportKit
       # expects. A `diff.noprefix`, `diff.mnemonicPrefix` or `diff.external` setting
       # would otherwise yield a diff in which no file is recognised — reported as
       # "no changes", with nothing to say why.
-      diff = git_capture("diff", "#{base}...HEAD", "--unified=0", "--no-color",
+      #
+      # core.quotePath=false is there for the same reason. By default git writes a
+      # path that has non-ASCII bytes as a quoted, octal-escaped string
+      # (`diff --git "a/app/models/caff\303\250.rb" "b/app/models/caff\303\250.rb"`),
+      # and quotes one side only when a rename has such a name on one side only;
+      # DIFF_FILE_RE matches neither. Unquoted, the header carries the path's own
+      # bytes, which #parse_git_diff reads as UTF-8. `-c` on the command line
+      # overrides every configuration file.
+      #
+      # git quotes a path that has a double quote, a backslash or a control
+      # character in it whatever the setting. DIFF_FILE_RE does not match those
+      # headers, so such a file is left out of diff coverage.
+      diff = git_capture("-c", "core.quotePath=false",
+                         "diff", "#{base}...HEAD", "--unified=0", "--no-color",
                          "--diff-filter=ACMR", "--find-renames",
                          "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/")
       unavailable!(git_diff_failure) if diff.nil?

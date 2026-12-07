@@ -2,6 +2,7 @@
 
 require "json"
 require "fileutils"
+require_relative "data_loader"
 
 module TestReportKit
   class ParallelMerger
@@ -118,6 +119,7 @@ module TestReportKit
 
     def merge_factory_prof
       payloads = factory_prof_files.filter_map { |f| read_json(f) }
+                                   .map { |data| DataLoader.test_prof_payload(data) }
       return if payloads.empty?
 
       total_count = total_top_level = 0
@@ -262,20 +264,21 @@ module TestReportKit
       files = collect("resource_usage.json")
       return if files.empty?
 
-      max_mem = 0
+      peak_memory_values = []
       total_cpu_user = total_cpu_sys = 0.0
 
       files.each do |f|
         data = read_json(f)
         next unless data
 
-        max_mem = [max_mem, data["peak_memory_mb"].to_i].max
+        peak_memory_values << data["peak_memory_mb"] if data["peak_memory_mb"].is_a?(Numeric)
         total_cpu_user += data["cpu_user_seconds"].to_f
         total_cpu_sys += data["cpu_system_seconds"].to_f
       end
 
       merged = {
-        "peak_memory_mb" => max_mem,
+        # nil when no node could sample its memory: unknown, not zero.
+        "peak_memory_mb" => peak_memory_values.max,
         "cpu_user_seconds" => total_cpu_user.round(1),
         "cpu_system_seconds" => total_cpu_sys.round(1)
       }

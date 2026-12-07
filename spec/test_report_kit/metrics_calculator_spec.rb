@@ -351,6 +351,13 @@ RSpec.describe TestReportKit::MetricsCalculator do
       expect(descs).to include("CartOptimizerSpec")
     end
 
+    it "shows hook time as before + let, the same parts that make up the hook percentage" do
+      cart = result[:insights][:false_security].find { |f| f[:description] == "CartOptimizerSpec" }
+
+      # 00:23.500 before + 00:05.800 let
+      expect(cart).to include(hook_time: "00:29.300", hook_pct: 75.9)
+    end
+
     it "identifies untested hot paths" do
       hot = result[:insights][:untested_hot_paths]
       expect(hot).to be_an(Array)

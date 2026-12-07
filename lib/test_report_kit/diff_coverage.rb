@@ -276,7 +276,8 @@ module TestReportKit
       diff = git_capture("-c", "core.quotePath=false",
                          "diff", "#{base}...HEAD", "--unified=0", "--no-color",
                          "--diff-filter=ACMR", "--find-renames",
-                         "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/")
+                         "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/",
+                         "--inter-hunk-context=0")
       unavailable!(git_diff_failure) if diff.nil?
       diff
     end

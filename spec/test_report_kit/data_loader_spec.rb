@@ -311,8 +311,73 @@ RSpec.describe TestReportKit::DataLoader do
         )
 
         data = nil
-        expect { data = loader.load_all.simplecov_data }.not_to output.to_stderr
+        # gone.rb and the directory are counted; what is not a path is ignored silently.
+        expect { data = loader.load_all.simplecov_data }
+          .to output("TestReportKit: 2 tracked files that no test loaded could not be read here and are left out of coverage\n")
+          .to_stderr
         expect(data.keys).to eq([loaded_path])
+      end
+
+      it "says nothing when every tracked file is accounted for" do
+        write_shards({ "coverage" => { loaded_path => { "lines" => [1, nil] } }, "tracked_files" => [never_loaded_path] })
+
+        expect { loader.load_all }.not_to output.to_stderr
+      end
+
+      context "when a shard ran under another checkout directory" do
+        let(:other_root) { "/home/runner/_work/negozio/negozio" }
+        let(:other_loaded_path) { File.join(other_root, "app/models/farmacia.rb") }
+        let(:other_never_loaded_path) { File.join(other_root, "app/models/mai.rb") }
+
+        it "treats the same file as one entry, whichever machine reported it", :aggregate_failures do
+          write_shards(
+            { "coverage" => { other_loaded_path => { "lines" => [1, nil] } }, "tracked_files" => [other_never_loaded_path] },
+            { "coverage" => { loaded_path => { "lines" => [2, nil] } }, "tracked_files" => [never_loaded_path] }
+          )
+
+          data = loader.load_all.simplecov_data
+
+          expect(data.keys).to contain_exactly(loaded_path, never_loaded_path)
+          expect(data[loaded_path]["lines"]).to eq([3, nil])
+          expect(data[never_loaded_path]["lines"]).to eq(never_loaded_lines)
+        end
+
+        it "does not add a file as never loaded when only the other machine loaded it" do
+          write_shards(
+            { "coverage" => { other_never_loaded_path => { "lines" => [nil, nil, 1, nil, 1, 1, nil, nil] } } },
+            { "coverage" => {}, "tracked_files" => [never_loaded_path] }
+          )
+
+          expect(loader.load_all.simplecov_data).to eq(
+            never_loaded_path => { "lines" => [nil, nil, 1, nil, 1, 1, nil, nil], "branches" => {} }
+          )
+        end
+
+        it "counts the other machine's tracked files when no shard ran under this directory", :aggregate_failures do
+          write_shards({ "coverage" => { other_loaded_path => { "lines" => [1, nil] } },
+                         "tracked_files" => [other_never_loaded_path] })
+
+          data = nil
+          expect { data = loader.load_all.simplecov_data }.not_to output.to_stderr
+          expect(data.keys).to contain_exactly(loaded_path, never_loaded_path)
+        end
+
+        it "maps a file that no longer exists here once the other root is known", :aggregate_failures do
+          removed = File.join(other_root, "app/models/rimosso.rb")
+          write_shards({ "coverage" => { other_loaded_path => { "lines" => [1, nil] }, removed => { "lines" => [1] } } })
+
+          expect(loader.load_all.simplecov_data.keys)
+            .to contain_exactly(loaded_path, File.join(tmpdir, "app/models/rimosso.rb"))
+        end
+
+        it "keeps a path as reported when nothing here corresponds to it", :aggregate_failures do
+          elsewhere = "/opt/altro/progetto/lib/sconosciuto.rb"
+          # Same file name as a project file, but a bare name is not enough to match.
+          same_name = "/opt/altro/farmacia.rb"
+          write_shards({ "coverage" => { elsewhere => { "lines" => [1] }, same_name => { "lines" => [0] } } })
+
+          expect(loader.load_all.simplecov_data.keys).to contain_exactly(elsewhere, same_name)
+        end
       end
 
       it "skips a tracked path Ruby refuses to resolve instead of raising", :aggregate_failures do
@@ -394,6 +459,17 @@ RSpec.describe TestReportKit::DataLoader do
       expect(loader.factory_prof_data["total_count"]).to eq(15832)
       expect(loader.factory_prof_data["stats"]).to be_an(Array)
       expect(loader.factory_prof_data["stats"].first["name"]).to eq("order")
+    end
+
+    it "unwraps the envelope test-prof 1.7 puts around the payload", :aggregate_failures do
+      payload = JSON.parse(File.read(File.join(FIXTURES_PATH, "factory_prof.json"), encoding: "UTF-8"))
+      File.write(File.join(tmpdir, "tmp/test_report/factory_prof.json"),
+                 JSON.generate("profiler" => "factory_prof", "schema_version" => 1, "test_prof_version" => "1.7.0",
+                               "data" => payload))
+
+      loader.load_all
+
+      expect(loader.factory_prof_data).to eq(payload)
     end
   end
 

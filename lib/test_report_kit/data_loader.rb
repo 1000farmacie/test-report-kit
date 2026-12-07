@@ -22,6 +22,15 @@ module TestReportKit
                 :event_prof_data, :rspec_dissect_data, :git_churn_data,
                 :resource_usage_data, :parallel_info_data
 
+    # test-prof >= 1.7 wraps what a profiler writes in an envelope:
+    #   { "profiler" => "factory_prof", "schema_version" => 1, "data" => { ... } }
+    # Older versions write the payload itself. Returns the payload either way.
+    def self.test_prof_payload(data)
+      return data unless data.is_a?(Hash) && data.key?("profiler") && data["data"].is_a?(Hash)
+
+      data["data"]
+    end
+
     def initialize(config: TestReportKit.configuration)
       @config = config
     end
@@ -29,7 +38,7 @@ module TestReportKit
     def load_all
       @simplecov_data    = load_simplecov
       @rspec_data        = load_json(rspec_results_path)
-      @factory_prof_data = load_json(factory_prof_path)
+      @factory_prof_data = self.class.test_prof_payload(load_json(factory_prof_path))
       @event_prof_data   = load_json(event_prof_path)
       @rspec_dissect_data = load_json(rspec_dissect_path)
       @git_churn_data    = load_json(git_churn_path)
@@ -60,7 +69,8 @@ module TestReportKit
       results = raw.each_value.select { |command_data| command_data.is_a?(Hash) && command_data["coverage"].is_a?(Hash) }
 
       results.each do |command_data|
-        command_data["coverage"].each do |filename, data|
+        command_data["coverage"].each do |reported_path, data|
+          filename = local_path(reported_path)
           normalized = normalize_file_coverage(data)
           merged[filename] = merged[filename] ? merge_file_coverage(merged[filename], normalized) : normalized
         end
@@ -68,6 +78,51 @@ module TestReportKit
 
       add_never_loaded_files(merged, results)
       merged
+    end
+
+    # Coverage keys are absolute paths on the machine that ran the tests. Shards can
+    # run under different checkout directories (hosted and self-hosted runners in
+    # one matrix) and the report can be built under yet another one. A path outside
+    # the project root is therefore mapped to the same file inside it, so that one
+    # file is one entry whichever machine reported it; otherwise it would be listed
+    # once per checkout directory, and again as never loaded.
+    #
+    # The other machine's root is learned from the first of its paths that has a
+    # counterpart here (the longest suffix naming an existing file, directory
+    # included) and then applied to every path under it, existing here or not.
+    # A path that matches nothing is kept as reported.
+    def local_path(reported_path)
+      @local_paths ||= {}
+      @local_paths[reported_path] ||= compute_local_path(reported_path)
+    end
+
+    def compute_local_path(reported_path)
+      path = reported_path.to_s
+      return path unless path.start_with?("/")
+      return path if path == project_root || path.start_with?("#{project_root}/")
+
+      known = foreign_roots.find { |root| path.start_with?("#{root}/") }
+      return File.join(project_root, path[(known.size + 1)..]) if known
+
+      segments = path.split("/")
+      # From the longest suffix down to "directory/file": a bare file name would
+      # match an unrelated file of the same name at the project root.
+      (2..(segments.size - 2)).each do |index|
+        candidate = File.join(project_root, *segments[index..])
+        next unless File.file?(candidate)
+
+        foreign_roots << segments[0...index].join("/")
+        return candidate
+      end
+      path
+    end
+
+    def foreign_roots
+      @foreign_roots ||= []
+    end
+
+    def project_root
+      @project_root ||= File.expand_path(@config.project_root.to_s)
     end
 
     # Every count goes through #hit_count here, so a file one result reported and
@@ -172,19 +227,29 @@ module TestReportKit
     # report does not for loaded files either — nor derives branches for a file
     # nobody ran.
     def add_never_loaded_files(merged, results)
+      unreadable = 0
       tracked_file_paths(results).each do |path|
         next if merged.key?(path)
 
         lines = never_loaded_lines(path)
-        merged[path] = { "lines" => lines, "branches" => {} } if lines
+        if lines
+          merged[path] = { "lines" => lines, "branches" => {} }
+        else
+          unreadable += 1
+        end
       end
+      return if unreadable.zero?
+
+      # Said out loud: without these files total coverage is higher than it should be.
+      warn "TestReportKit: #{unreadable} tracked file#{'s' unless unreadable == 1} that no test loaded " \
+           "could not be read here and #{unreadable == 1 ? 'is' : 'are'} left out of coverage"
     end
 
     def tracked_file_paths(results)
       results.flat_map do |command_data|
         tracked = command_data["tracked_files"]
         tracked.is_a?(Array) ? tracked.select { |path| path.is_a?(String) && !path.empty? } : []
-      end.uniq
+      end.map { |path| local_path(path) }.uniq
     end
 
     # 0 for each line Ruby would have counted had the file been loaded, nil for

@@ -179,6 +179,19 @@ RSpec.describe TestReportKit::ParallelMerger do
       expect(merged_json("factory_prof.json")["total_time"]).to eq("1.5s")
     end
 
+    it "reads the envelope test-prof 1.7 puts around the payload", :aggregate_failures do
+      [node0_dir, node1_dir].each do |node_dir|
+        payload = JSON.parse(File.read(File.join(node_dir, "factory_prof.json")))
+        write_node_json(node_dir, "factory_prof.json", "profiler" => "factory_prof", "schema_version" => 1,
+                                                       "test_prof_version" => "1.7.0", "data" => payload)
+      end
+
+      merge_quietly
+
+      expect(merged_json("factory_prof.json")).to include("total_count" => 55, "total_time" => "2.7s")
+      expect(merged_json("factory_prof.json")["stats"].map { |stat| stat["name"] }).to eq(%w[user order])
+    end
+
     it "counts a node once when it uploaded both factory_prof.json and the raw test-prof file", :aggregate_failures do
       # Runner copies tmp/test_prof/test-prof.result.json to factory_prof.json, and a
       # CI job that uploads both tmp/test_report/ and tmp/test_prof/ ships both copies.
@@ -213,6 +226,28 @@ RSpec.describe TestReportKit::ParallelMerger do
 
       expect(merged_json("factory_prof.json")["stats"].map { |stat| [stat["name"], stat["total_count"]] })
         .to eq([["busy", 50], ["rare", 6]])
+    end
+  end
+
+  describe "resource usage" do
+    it "leaves peak memory unknown when no node could sample it", :aggregate_failures do
+      [node0_dir, node1_dir].each do |node_dir|
+        write_node_json(node_dir, "resource_usage.json", "peak_memory_mb" => nil, "cpu_user_seconds" => 1.0,
+                                                         "cpu_system_seconds" => 0.5)
+      end
+
+      merge_quietly
+
+      expect(merged_json("resource_usage.json")).to eq("peak_memory_mb" => nil, "cpu_user_seconds" => 2.0,
+                                                       "cpu_system_seconds" => 1.0)
+    end
+
+    it "takes the largest sampled peak and ignores nodes without one" do
+      write_node_json(node0_dir, "resource_usage.json", "peak_memory_mb" => nil)
+
+      merge_quietly
+
+      expect(merged_json("resource_usage.json")["peak_memory_mb"]).to eq(120)
     end
   end
 

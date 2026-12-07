@@ -442,11 +442,17 @@ module TestReportKit
           location: suite["location"],
           description: suite["description"],
           total_time: suite["total_time"],
-          hook_time: suite["before_time"],
+          hook_time: hook_time(suite),
           example_time: suite["example_time"],
           hook_pct: hook_pct.round(1)
         }
       end
+    end
+
+    # Hook % is before + let, so the time shown next to it is their sum as well.
+    def hook_time(suite)
+      seconds = parse_factory_time(suite["before_time"]) + parse_factory_time(suite["let_time"])
+      format("%02d:%06.3f", (seconds / 60).floor, seconds % 60)
     end
 
     def untested_hot_paths

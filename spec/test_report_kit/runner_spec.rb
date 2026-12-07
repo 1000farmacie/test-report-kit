@@ -177,7 +177,45 @@ RSpec.describe TestReportKit::Runner do
   describe "parse_rspec_dissect_text" do
     let(:runner) { described_class.new(config, mode: :generate) }
 
-    it "parses suites in the modern test-prof format (no percentage between time and 'of')" do
+    # Captured from a real run with test-prof 1.6.3 (bold codes and `let` lines included).
+    it "parses the split layout of test-prof 1.5+ (setup of total / count, with the parts)", :aggregate_failures do
+      FileUtils.mkdir_p(config.output_dir)
+      text_path = File.join(config.output_dir, "rspec_dissect_output.txt")
+      File.write(text_path, <<~TEXT, encoding: "UTF-8")
+        [TEST PROF INFO] RSpecDissect report
+
+        Total time: 00:00.052
+        Total setup time: 00:00.029
+
+
+        Top 5 slowest suites by setup time:
+
+        service (./spec/services/svc_spec.rb:1) \u2013 \e[1m00:00.019\e[22m of 00:00.041 / 2 (before: 00:00.019, before let: 00:00.019, lazy let: 00:00.000)
+         \u21B3 users \u2013 00:00.019 (2)
+
+        Price (./spec/models/price_spec.rb:3) \u2013 \e[1m00:00.090\e[22m of 00:00.122 / 2 (before: 00:00.040, before let: 00:00.000, lazy let: 00:00.050)
+         \u21B3 price \u2013 00:00.050 (1)
+      TEXT
+
+      runner.send(:parse_rspec_dissect_text, text_path)
+      result = JSON.parse(File.read(File.join(config.output_dir, "rspec_dissect.json"), encoding: "UTF-8"))
+
+      expect(result["total_time"]).to eq("00:00.052")
+      expect(result["suites"].map { |suite| suite["description"] }).to eq(%w[service Price])
+
+      # Hook time excludes the lets evaluated inside hooks; let time is all let time.
+      expect(result["suites"].last).to eq(
+        "description" => "Price", "location" => "./spec/models/price_spec.rb:3",
+        "total_time" => "00:00.122", "example_count" => 2,
+        "before_time" => "00:00.040", "let_time" => "00:00.050", "example_time" => "00:00.032",
+        "before_pct" => 32.8, "let_pct" => 41.0, "example_pct" => 26.2
+      )
+      expect(result["suites"].first).to include(
+        "before_time" => "00:00.000", "let_time" => "00:00.019", "example_time" => "00:00.022"
+      )
+    end
+
+    it "parses the older two-list layout (one figure per line, count in brackets)" do
       FileUtils.mkdir_p(config.output_dir)
       text_path = File.join(config.output_dir, "rspec_dissect_output.txt")
       File.write(text_path, <<~TEXT)
@@ -1226,30 +1264,24 @@ RSpec.describe TestReportKit::Runner do
     # Stands in for MarkdownExporter, Generator or SummaryExporter. Its constructor is
     # as strict about keywords as theirs and records what it got for
     # `diff_unavailable_reason:`, so "passed nil" and "not passed" can be told apart.
-    def report_writer(role, takes_reason:)
+    def report_writer(role)
       received = self.received
-      writer = Class.new do
+      Class.new do
+        define_method(:initialize) do |metrics:, diff_coverage:, config:, data_loader: nil, markdown_content: nil,
+                                       diff_unavailable_reason: :not_passed|
+          received[role] = diff_unavailable_reason
+        end
+
         def build = "# report"
         def export = "exported"
         def generate = "generated"
       end
-      if takes_reason
-        writer.define_method(:initialize) do |metrics:, diff_coverage:, config:, data_loader: nil, markdown_content: nil,
-                                              diff_unavailable_reason: :not_passed|
-          received[role] = diff_unavailable_reason
-        end
-      else
-        writer.define_method(:initialize) do |metrics:, diff_coverage:, config:, data_loader: nil, markdown_content: nil|
-          received[role] = :keyword_not_taken
-        end
-      end
-      writer
     end
 
-    def stub_report_writers(takes_reason: true)
-      stub_const("TestReportKit::MarkdownExporter", report_writer(:markdown, takes_reason: takes_reason))
-      stub_const("TestReportKit::Generator", report_writer(:dashboard, takes_reason: takes_reason))
-      stub_const("TestReportKit::SummaryExporter", report_writer(:summary, takes_reason: takes_reason))
+    def stub_report_writers
+      stub_const("TestReportKit::MarkdownExporter", report_writer(:markdown))
+      stub_const("TestReportKit::Generator", report_writer(:dashboard))
+      stub_const("TestReportKit::SummaryExporter", report_writer(:summary))
     end
 
     def install_coverage_fixture
@@ -1304,25 +1336,14 @@ RSpec.describe TestReportKit::Runner do
       expect(received).to eq(markdown: nil, dashboard: nil, summary: nil)
     end
 
-    it "works with report writers that do not take the keyword" do
-      stub_report_writers(takes_reason: false)
-      install_coverage_fixture
-      stub_diff_coverage(unavailable_reason: missing_base_reason)
-
-      expect { generate_report(:generate) }.not_to raise_error
-      expect(received.keys).to contain_exactly(:markdown, :dashboard, :summary)
-    end
-
-    # With the real writers. summary.json has the key only when SummaryExporter takes
-    # the keyword, and then it has to be the runner's reason, not a default.
-    it "does not lose the reason on the way to a summary.json that reports it" do
+    it "reaches summary.json through the real writers" do
       install_coverage_fixture
       stub_diff_coverage(unavailable_reason: missing_base_reason)
 
       generate_report(:generate)
       summary = read_json(File.join(config.output_dir, "summary.json"))
 
-      expect(summary.fetch("diff_coverage_unavailable_reason", missing_base_reason)).to eq(missing_base_reason)
+      expect(summary["diff_coverage_unavailable_reason"]).to eq(missing_base_reason)
     end
 
     it "still fails the diff coverage gate with the reason" do

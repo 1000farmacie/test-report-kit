@@ -667,6 +667,25 @@ RSpec.describe TestReportKit::DiffCoverage do
       expect(result.files.map(&:path)).to eq(["app/models/farmacia.rb"])
     end
 
+    it "counts only the changed lines when the git config widens hunks (diff.interHunkContext)" do
+      # With inter-hunk context git fuses nearby hunks, and the fused hunk's line
+      # count includes the unchanged lines in between.
+      hours_path = File.join(repo, "app/models/orario.rb")
+      git!("checkout", "--quiet", "main")
+      File.write(hours_path, (1..10).map { |n| "# riga #{n}\n" }.join)
+      git!("add", "-A")
+      git!("commit", "--quiet", "-m", "orario")
+      git!("checkout", "--quiet", "feature")
+      git!("merge", "--quiet", "-m", "merge main", "main")
+      File.write(hours_path, (1..10).map { |n| [2, 8].include?(n) ? "# riga #{n} cambiata\n" : "# riga #{n}\n" }.join)
+      git!("commit", "--quiet", "-am", "due righe")
+      git!("config", "diff.interHunkContext", "10")
+
+      result = Dir.chdir(repo) { repo_diff_coverage.call }
+
+      expect(result.files.find { |file| file.path == "app/models/orario.rb" }.changed_lines).to eq([2, 8])
+    end
+
     it "resolves the base through origin/ on a detached merge commit, as a pull_request CI checkout is", :aggregate_failures do
       git!("checkout", "--quiet", "main")
       File.write(File.join(repo, "README.md"), "moved on\n")

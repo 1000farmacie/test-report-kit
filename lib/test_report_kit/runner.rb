@@ -414,34 +414,34 @@ module TestReportKit
         config: @config
       ).call
 
-      md_exporter = report_writer(MarkdownExporter, metrics: metrics, diff_coverage: diff_coverage, config: @config)
+      md_exporter = MarkdownExporter.new(
+        metrics: metrics,
+        diff_coverage: diff_coverage,
+        config: @config,
+        diff_unavailable_reason: reported_diff_unavailable_reason
+      )
       markdown_content = md_exporter.build
       md_path = md_exporter.export
 
-      report_path = report_writer(
-        Generator,
+      report_path = Generator.new(
         metrics: metrics,
         diff_coverage: diff_coverage,
         data_loader: loader,
         config: @config,
-        markdown_content: markdown_content
+        markdown_content: markdown_content,
+        diff_unavailable_reason: reported_diff_unavailable_reason
       ).generate
 
-      summary_path = report_writer(SummaryExporter, metrics: metrics, diff_coverage: diff_coverage, config: @config).export
+      summary_path = SummaryExporter.new(
+        metrics: metrics,
+        diff_coverage: diff_coverage,
+        config: @config,
+        diff_unavailable_reason: reported_diff_unavailable_reason
+      ).export
 
       puts "TestReportKit: Dashboard → #{report_path}"
       puts "TestReportKit: Summary  → #{summary_path}"
       puts "TestReportKit: Markdown → #{md_path}"
-    end
-
-    # Builds one of the report writers, telling it why diff coverage is unavailable.
-    # The keyword is left out for a class whose constructor does not declare it:
-    # works with exporters that do not take the keyword.
-    def report_writer(writer_class, **arguments)
-      if writer_class.instance_method(:initialize).parameters.include?(%i[key diff_unavailable_reason])
-        arguments[:diff_unavailable_reason] = reported_diff_unavailable_reason
-      end
-      writer_class.new(**arguments)
     end
 
     # What the report says about a missing diff coverage: the reason the gate uses,
@@ -553,19 +553,62 @@ module TestReportKit
       puts "TestReportKit: Parsed EventProf → #{json_path}"
     end
 
+    # test-prof 1.5+ prints one line per suite with the setup time already split:
+    #   Desc (location) – SETUP of TOTAL / COUNT (before: B, before let: BL, lazy let: LL)
+    # SETUP = B + LL, and BL is the part of B spent evaluating `let`s inside hooks.
+    DISSECT_SPLIT_RE = %r{
+      ^([^\n()]+?)\s\(([^\n()]+?)\)\s[\u2013\-]\s([\d:.]+)\sof\s([\d:.]+)\s/\s(\d+)
+      \s\(before:\s([\d:.]+),\sbefore\slet:\s([\d:.]+),\slazy\slet:\s([\d:.]+)\)
+    }x
+
+    # Older test-prof prints the same suite in two lists ("by `let` time" and "by
+    # `before(:each)` time"), one figure per line:
+    #   Desc (location) – TIME of TOTAL (COUNT)
+    # with a `(pct%)` between TIME and "of" in still older versions.
+    DISSECT_SECTION_RE = /^([^\n()]+?) \(([^\n()]+?)\) [\u2013\-] ([\d:.]+)(?: \(([\d.]+)%\))? of ([\d:.]+) \((\d+)\)/
+
     def parse_rspec_dissect_text(text_path)
       return unless text_path && File.exist?(text_path)
 
       content = strip_ansi(read_text(text_path))
       total_match = content.match(/Total time: ([\d:.]+)/)
 
+      suites = dissect_split_suites(content)
+      suites = dissect_section_suites(content) if suites.empty?
+
+      result = { "total_time" => total_match&.[](1), "suites" => suites }
+      json_path = File.join(@config.output_dir, "rspec_dissect.json")
+      write_json(json_path, result)
+      puts "TestReportKit: Parsed RSpecDissect → #{json_path}"
+    end
+
+    # Hook time is reported without the `let`s evaluated inside hooks, and all `let`
+    # time together, so that before + let + example adds up to the suite's total.
+    def dissect_split_suites(content)
+      content.scan(DISSECT_SPLIT_RE).map do |description, location, _setup, total, count, before, before_let, lazy_let|
+        total_secs = parse_duration(total)
+        let_secs = parse_duration(before_let) + parse_duration(lazy_let)
+        before_secs = [parse_duration(before) - parse_duration(before_let), 0.0].max
+        example_secs = [total_secs - before_secs - let_secs, 0.0].max
+
+        {
+          "description" => description.strip, "location" => location,
+          "total_time" => total, "example_count" => count.to_i,
+          "before_time" => format_duration_short(before_secs),
+          "let_time" => format_duration_short(let_secs),
+          "example_time" => format_duration_short(example_secs),
+          "before_pct" => dissect_pct(before_secs, total_secs),
+          "let_pct" => dissect_pct(let_secs, total_secs),
+          "example_pct" => dissect_pct(example_secs, total_secs)
+        }
+      end.uniq { |suite| suite["location"] }
+    end
+
+    # One figure per suite and list: the larger reading per location is kept and
+    # shown as hook time, since the two lists cannot be told apart reliably.
+    def dissect_section_suites(content)
       suites = []
-      # Pattern: description (location) – setup_time (pct%) of total_time (count)
-      # test-prof's current dissect output is `description (location) \u2013 setup_time of total_time (count)`.
-      # Older versions emitted `(pct%)` between setup_time and "of"; we match it optionally.
-      # The same suite appears twice \u2014 once under "by `let` time" and once under "by `before(:each)` time"
-      # \u2014 so we keep the larger reading per location.
-      content.scan(/^([^\n()]+?) \(([^\n()]+?)\) [\u2013\-] ([\d:.]+)(?: \(([\d.]+)%\))? of ([\d:.]+) \((\d+)\)/) do
+      content.scan(DISSECT_SECTION_RE) do
         total_secs = parse_duration($5)
         section_secs = parse_duration($3)
         section_pct = $4 ? $4.to_f : (total_secs.zero? ? 0.0 : (section_secs / total_secs * 100))
@@ -589,11 +632,10 @@ module TestReportKit
         }
       end
       suites.each { |s| s.delete(:_section_secs) }
+    end
 
-      result = { "total_time" => total_match&.[](1), "suites" => suites }
-      json_path = File.join(@config.output_dir, "rspec_dissect.json")
-      write_json(json_path, result)
-      puts "TestReportKit: Parsed RSpecDissect → #{json_path}"
+    def dissect_pct(part_secs, total_secs)
+      total_secs.zero? ? 0.0 : (part_secs / total_secs * 100).round(1)
     end
 
     def strip_ansi(text)

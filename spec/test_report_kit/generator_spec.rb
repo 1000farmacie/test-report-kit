@@ -422,6 +422,73 @@ RSpec.describe TestReportKit::Generator do
     end
   end
 
+  describe "how the test run ended" do
+    let(:test_run) { { status: :passed, detail: nil, messages: [] } }
+    let(:generator) do
+      described_class.new(metrics: metrics.merge(test_run: test_run), diff_coverage: diff_coverage,
+                          data_loader: data_loader, config: config)
+    end
+    let(:html) { generate_html }
+
+    it "shows a green badge and no alert for a passed run", :aggregate_failures do
+      expect(html).to include('<span class="badge badge-pass">all passing</span>')
+      expect(html).not_to include('id="run-alert"')
+    end
+
+    context "when an example failed" do
+      let(:test_run) { { status: :failed, detail: nil, messages: [] } }
+
+      it "shows a red badge", :aggregate_failures do
+        expect(html).to include('<span class="badge badge-fail">failures detected</span>')
+        expect(html).not_to include('id="run-alert"')
+      end
+    end
+
+    # "0 failures" used to be enough for the green badge: a spec file that failed
+    # to load and a killed RSpec process both had it.
+    context "when RSpec did not finish" do
+      let(:test_run) do
+        { status: :errored, detail: %(RSpec was killed by SIGKILL <b>"now"</b>),
+          messages: ["NameError: uninitialized constant <script>alert(1)</script>", "caf\xE9 & more".b] }
+      end
+
+      it "shows a red badge and says why, escaped", :aggregate_failures do
+        expect(html).to include('<span class="badge badge-fail">run did not finish</span>')
+        expect(html).not_to include("all passing")
+        expect(html).to include("<strong>The test run did not finish.</strong> " \
+                                "RSpec was killed by SIGKILL &lt;b&gt;&quot;now&quot;&lt;/b&gt;.")
+        expect(html).to include("<pre>NameError: uninitialized constant &lt;script&gt;alert(1)&lt;/script&gt;</pre>")
+        expect(html).to include("<pre>caf\uFFFD &amp; more</pre>")
+        expect(generator.send(:all_passing?)).to be(false)
+      end
+    end
+
+    context "when there are no test results" do
+      let(:test_run) { { status: :unknown, detail: nil, messages: [] } }
+
+      it "claims neither a pass nor a failure", :aggregate_failures do
+        expect(html).to include('<span class="badge badge-unknown">no test results</span>')
+        expect(html).not_to include("all passing")
+      end
+    end
+
+    it "falls back to the failure count for metrics built without a run status", :aggregate_failures do
+      bare = described_class.new(metrics: metrics.reject { |key, _| key == :test_run }, diff_coverage: diff_coverage,
+                                 data_loader: data_loader, config: config)
+
+      expect(bare.send(:test_run)[:status]).to eq(metrics[:rspec_summary][:failure_count].to_i.positive? ? :failed : :passed)
+    end
+  end
+
+  # Counts come from JSON artifacts a pull request's own test process writes.
+  describe "format_number" do
+    it "groups digits, shows a dash for nil and escapes anything else", :aggregate_failures do
+      expect(generator.send(:format_number, 1_234_567)).to eq("1,234,567")
+      expect(generator.send(:format_number, nil)).to eq("—")
+      expect(generator.send(:format_number, "<img src=x onerror=alert(1)>")).to eq("&lt;img src=x onerror=alert(1)&gt;")
+    end
+  end
+
   describe "diff coverage gate" do
     def diff_result(pct:, passed:, executable:, covered:)
       TestReportKit::DiffCoverage::Result.new(

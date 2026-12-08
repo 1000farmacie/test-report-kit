@@ -3,7 +3,6 @@
 module TestReportKit
   class Configuration
     attr_accessor :project_name,
-                  :output_dir,
                   :profilers,
                   :churn_days,
                   :coverage_threshold,
@@ -11,7 +10,6 @@ module TestReportKit
                   :diff_base_branch,
                   :slow_test_threshold,
                   :factory_cascade_threshold,
-                  :project_root,
                   :github_url,
                   :github_pr_number,
                   :event_prof_event,
@@ -19,6 +17,7 @@ module TestReportKit
                   :fail_on_diff_coverage,
                   :simplecov_track_files,
                   :branch_coverage
+    attr_writer :output_dir, :project_root
 
     def initialize
       @project_name             = nil
@@ -29,6 +28,8 @@ module TestReportKit
       @diff_coverage_threshold  = 90
       @diff_base_branch         = "main"
       @slow_test_threshold      = 5.0
+      # Accepted for compatibility; nothing reads it. The cascade suggestions on
+      # the Factory Health tab use fixed ratios (3x "high", 5x "critical").
       @factory_cascade_threshold = 10
       @project_root             = Dir.pwd
       @github_url               = nil
@@ -48,8 +49,32 @@ module TestReportKit
       @branch_coverage          = true
     end
 
+    # Both paths are handed out tagged as UTF-8. Without a UTF-8 locale Ruby tags
+    # Dir.pwd (and so every path built from it) as ASCII-8BIT or US-ASCII, and a
+    # directory with a non-ASCII name then raises Encoding::CompatibilityError
+    # the first time it is joined with UTF-8 text -- a status line is enough.
+    def output_dir
+      path_text(@output_dir)
+    end
+
+    def project_root
+      path_text(@project_root)
+    end
+
     def resolved_project_name
       @project_name || File.basename(project_root)
+    end
+
+    private
+
+    # The same bytes read as UTF-8. A path is never altered: one that is not
+    # valid UTF-8 (a Latin-1 file system) is returned as it came, because a
+    # replaced byte would name a different file.
+    def path_text(path)
+      return path unless path.is_a?(String) && path.encoding != Encoding::UTF_8
+
+      text = path.dup.force_encoding(Encoding::UTF_8)
+      text.valid_encoding? ? text : path
     end
   end
 end

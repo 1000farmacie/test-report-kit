@@ -238,6 +238,61 @@ RSpec.describe TestReportKit::CLI do
     end
   end
 
+  # `bundle exec` works from any subdirectory; the command takes the current
+  # directory as the project and would report a green run of nothing.
+  describe "running outside the directory of the Gemfile" do
+    let(:subdirectory) { File.join(project_dir, "spec") }
+
+    around do |example|
+      saved = ENV.fetch("BUNDLE_GEMFILE", nil)
+      ENV["BUNDLE_GEMFILE"] = write_project_file("Gemfile", "")
+      FileUtils.mkdir_p(subdirectory)
+      example.run
+    ensure
+      saved ? ENV["BUNDLE_GEMFILE"] = saved : ENV.delete("BUNDLE_GEMFILE")
+    end
+
+    before { allow(TestReportKit).to receive(:run!).and_return(0) }
+
+    it "says which directory it takes as the project", :aggregate_failures do
+      result = Dir.chdir(subdirectory) { run_cli("generate") }
+
+      expect(result.status).to eq(0)
+      expect(result.stderr).to match(/no config file here, and the bundle's Gemfile is in .*The current directory \(.*spec\)/)
+    end
+
+    it "says nothing from the Gemfile's directory, or when a config file was found", :aggregate_failures do
+      expect(run_cli("generate").stderr).to eq("")
+
+      write_config(File.join("spec", ".test_report_kit.rb"), "nested")
+      expect(Dir.chdir(subdirectory) { run_cli("generate") }.stderr).to eq("")
+    end
+  end
+
+  describe "the rake tasks" do
+    around do |example|
+      previous_application = Rake.application
+      Rake.application = Rake::Application.new
+      Rake::Task.define_task(:environment)
+      load File.join(gem_root, "lib", "tasks", "test_report_kit.rake")
+      example.run
+    ensure
+      Rake.application = previous_application
+    end
+
+    # `rake test_report:full` is what every CI shard runs, and its exit status is
+    # what turns the job red.
+    { "full" => :full, "coverage" => :coverage, "profile" => :profile, "generate" => :generate }.each do |task, mode|
+      it "test_report:#{task} boots the app, runs mode #{mode.inspect} and exits with its status", :aggregate_failures do
+        expect(TestReportKit).to receive(:run!).with(mode: mode).and_return(3)
+
+        expect { Rake::Task["test_report:#{task}"].invoke }
+          .to raise_error(SystemExit) { |error| expect(error.status).to eq(3) }
+        expect(Rake::Task["test_report:#{task}"].prerequisites).to eq(["environment"])
+      end
+    end
+  end
+
   describe "TestReportKit.merge!" do
     it "is the implementation the rake task uses, so rake and the command cannot drift", :aggregate_failures do
       previous_application = Rake.application

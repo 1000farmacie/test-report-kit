@@ -18,6 +18,9 @@ Upgrade notes — numbers that change without any change in your code:
 - **Peak memory is the RSpec process's**, not the launcher's, so the figure rises.
 - **Enabled gates fail when they cannot be evaluated**, and are applied by
   `generate` and `merge` too.
+- **A run that did not finish is no longer "all passing".** A spec file that fails to
+  load, or an RSpec process that is killed, now shows "run did not finish" with the
+  reason. `summary.json` has `test_run_status`.
 
 ### Added
 - **`test_report_kit` executable** (`bundle exec test_report_kit full|coverage|profile|generate|merge`).
@@ -36,6 +39,13 @@ Upgrade notes — numbers that change without any change in your code:
 - **CI for the gem itself**: the suite runs on Ruby 3.1–3.4, and once without a UTF-8 locale.
 
 ### Fixed
+- **The report said "all passing" when RSpec had not finished.** A spec file that failed
+  to load left "0 examples, 0 failures" and a green badge; so did a killed run, and after
+  a merge the shard simply disappeared. The runner now records how RSpec ended
+  (`rspec_exit_code`, `rspec_signal` in `resource_usage.json`), and the dashboard,
+  `report.md` and `summary.json` (`test_run_status`, `errors_outside_of_examples`,
+  `rspec_exit_code`) say that the run did not finish, why, and what RSpec printed. A
+  merged report keeps the shard in the Parallel tab.
 - **Branch coverage was always 0% and boot-loaded files were missing** when the host's
   `rails_helper.rb` started SimpleCov. RSpec loads what `.rspec` requires before
   command-line `--require`s, so the host's `SimpleCov.start` ran first and the gem's
@@ -85,6 +95,19 @@ Upgrade notes — numbers that change without any change in your code:
   The markdown downloaded from the dashboard is now `report.md` byte for byte.
 - **A non-finite number** (`Infinity`, `NaN`) in the metrics aborted `summary.json`; it is
   written as `null`.
+- **A branch name with backticks** (on a pull request the name is the author's choice)
+  left its code span in `report.md`, so part of it was rendered as markdown in the PR
+  comment. Branch, SHA and file paths are now written the same safe way as other
+  untrusted text.
+- **Numbers read from JSON artifacts were printed unescaped** in about twenty places of
+  the dashboard. A string in their place could inject markup.
+- **A carriage return in a failure message** made the markdown downloaded from the
+  dashboard differ from `report.md`. The report uses LF throughout.
+- **The standalone command could not load a config file** whose path was not valid UTF-8
+  from a directory with a non-ASCII name, and the rake tasks crashed in such a directory
+  when no UTF-8 locale was set.
+- **A previous run's `rspec_results.json` was reported** when RSpec died before writing a
+  new one.
 - **A host that assigns `config.backtrace_exclusion_patterns`** got the launcher's own
   `-e:1` frames at the end of every failure backtrace.
 
@@ -99,6 +122,10 @@ Upgrade notes — numbers that change without any change in your code:
   prints ten deprecation warnings per run.
 - Over-tested detection maps a source file to its specs the same way the PR section does
   (`app/**` and `lib/**` only).
+- The standalone command prints a note when it finds no config file and the bundle's
+  Gemfile is in another directory: it takes the current directory as the project.
+- README: the non-Rails Rakefile snippet defines the `:environment` task the tasks need,
+  and the standalone report job uses the same artifact names as the full example.
 - A warning says how many tracked files that no test loaded could not be read on this
   machine (and are therefore left out of coverage).
 

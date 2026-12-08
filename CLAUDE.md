@@ -19,7 +19,7 @@ LANG=C.UTF-8 bundle exec rspec
 env -u LANG -u LC_ALL -u LC_CTYPE bundle exec rspec
 ```
 
-`runner_spec.rb` starts real `bundle exec` child processes in a temp project, so it needs `bundle` on PATH.
+`runner_spec.rb` starts real `bundle exec` child processes in a temp project, so it needs `bundle` on PATH. Without a locale the suite also needs an ASCII-only `TMPDIR`: Bundler itself fails to start in a non-ASCII directory then.
 
 ## Architecture
 
@@ -35,7 +35,7 @@ rake test_report:full   (or: bundle exec test_report_kit full — no Rails boot)
       → host SimpleCov or profile-only: plain `bundle exec rspec`
       → captures stdout → splits EventProf/RSpecDissect text → parses to JSON
       → locates FactoryProf test-prof.result*.json → copies to output_dir
-      → samples the child's peak memory (RSS) + CPU time → saves resource_usage.json
+      → samples the child's peak memory (RSS) + CPU time, records exit code / signal → saves resource_usage.json
     → compute_git_churn (git log --since)
     → DataLoader.load_all (reads all JSON files)
     → DiffCoverage.call (git diff + SimpleCov cross-reference)
@@ -54,6 +54,7 @@ rake test_report:full   (or: bundle exec test_report_kit full — no Rails boot)
 - **Railtie** auto-loads rake tasks when the gem is in a Rails Gemfile. No manual require needed.
 - **Two entry points, one implementation.** The rake tasks need `:environment` (Rails boot); `exe/test_report_kit` does not. Both call `TestReportKit.run!` / `TestReportKit.merge!`.
 - **Gates fail closed.** An enabled `fail_on_*` gate that cannot be evaluated (no coverage data, unreadable summary, diff not computable) fails the run. `DiffCoverage#unavailable_reason` is what tells "nothing to check" (nil) from "could not tell" (String).
+- **"0 failures" is not "all passing".** `MetricsCalculator#test_run` gives `:passed` / `:failed` / `:errored` / `:unknown` from RSpec's `errors_outside_of_examples_count` and the exit code and signal the runner stores in `resource_usage.json`. Every writer (badge, `report.md`, `summary.json`) goes through it; never judge a run by `failure_count` alone.
 - **Unknown is not zero.** `branch_coverage_pct` and `peak_memory_mb` are nil / JSON `null` when not measured, and render as "—" or are left out.
 
 ## File Layout
@@ -107,7 +108,6 @@ TestReportKit.configure do |config|
   config.diff_coverage_threshold  = 90                 # Diff coverage gate (%)
   config.churn_days               = 90                 # Git churn lookback (days)
   config.slow_test_threshold      = 5.0                # Flag tests slower than this (seconds)
-  config.factory_cascade_threshold = 10                # Flag factories with cascade above this
   config.github_url               = "https://github.com/org/repo"  # Enables source links
   config.event_prof_event         = "factory.create"   # EventProf event to track
   config.profilers                = %i[factory_prof rspec_dissect event_prof]  # Which profilers

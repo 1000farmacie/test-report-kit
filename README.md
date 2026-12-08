@@ -51,10 +51,11 @@ open tmp/test_report/index.html
 
 Auto-integrates via Railtie. No manual require needed.
 
-For non-Rails projects, add to your Rakefile:
+For non-Rails projects use the [standalone command](#standalone-command-no-rails-boot): `bundle exec test_report_kit full`. The rake tasks depend on an `:environment` task, which only Rails defines; to use them anyway, add to your Rakefile:
 
 ```ruby
 require "test_report_kit"
+task :environment            # Rails defines this; elsewhere an empty one will do
 load "tasks/test_report_kit.rake"
 ```
 
@@ -77,7 +78,7 @@ bundle exec test_report_kit full        # same as rake test_report:full
 bundle exec test_report_kit coverage    # same as rake test_report:coverage
 bundle exec test_report_kit profile     # same as rake test_report:profile
 bundle exec test_report_kit generate    # same as rake test_report:generate
-bundle exec test_report_kit merge "artifacts/test-report-shard-*"   # same as rake "test_report:merge[...]"
+bundle exec test_report_kit merge "artifacts/test-results-*"   # same as rake "test_report:merge[...]"
 bundle exec test_report_kit --help
 bundle exec test_report_kit --version
 ```
@@ -95,7 +96,7 @@ Without Rails there is no initializer, so the command reads a plain Ruby file:
 2. `config/test_report_kit.rb`, otherwise
 3. `.test_report_kit.rb`, otherwise the defaults.
 
-Paths are relative to the directory the command runs in.
+Paths are relative to the directory the command runs in, and so are the spec paths and the output directory: run it from the project root. Unlike rake, which changes to the Rakefile's directory, the command stays where it is started. It prints a note when it finds no config file and the bundle's Gemfile is in another directory.
 
 ```ruby
 # config/test_report_kit.rb
@@ -131,8 +132,8 @@ In the [CI integration](#ci-integration-sticky-pr-comment) below, the `report` j
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
-          pattern: test-report-shard-*
-      - run: bundle exec test_report_kit merge "artifacts/test-report-shard-*"
+          pattern: test-results-*
+      - run: bundle exec test_report_kit merge "artifacts/test-results-*"
         env:
           TEST_REPORT_PR_NUMBER: ${{ github.event.pull_request.number }}   # optional: PR-diff links in report.md
       # ...upload tmp/test_report/ and post tmp/test_report/report.md as in the full example below
@@ -235,12 +236,25 @@ All written to `output_dir` (default `tmp/test_report/`):
 | `index.html` | Dashboard (self-contained, open in browser) |
 | `summary.json` | CI consumption (PR comments, threshold gates) |
 | `report.md` | Markdown report with action items (for AI/code review tools) |
-| `resource_usage.json` | Peak memory of the RSpec process (MB, `null` if it could not be sampled), CPU time (user/system seconds) |
+| `resource_usage.json` | Peak memory of the RSpec process (MB, `null` if it could not be sampled), CPU time (user/system seconds), and how RSpec ended (`rspec_exit_code`, `rspec_signal`) |
 | `rspec_results.json` | Raw RSpec JSON output |
 | `factory_prof.json` | FactoryProf data |
 | `event_prof.json` | EventProf data |
 | `rspec_dissect.json` | RSpecDissect data |
 | `git_churn.json` | Per-file commit counts (last N days) |
+
+### A run that did not finish
+
+"0 failures" is not the same as "all passing". The report tells four outcomes apart, in the header badge, in `report.md` and as `test_run_status` in `summary.json`:
+
+| Status | Meaning |
+|--------|---------|
+| `passed` | Every example ran and none failed |
+| `failed` | At least one example failed |
+| `errored` | RSpec did not finish: a spec file failed to load (RSpec runs no example and counts an "error outside of examples"), the process was killed (out of memory), or it exited non-zero although no example failed |
+| `unknown` | There are no test results (for instance `generate` without a run) |
+
+For `errored` the report says why and quotes what RSpec printed. In a merged report a shard that ran nothing stays in the Parallel tab, marked with how it ended. `summary.json` also carries `errors_outside_of_examples` and `rspec_exit_code`.
 
 ## CI integration (sticky PR comment)
 

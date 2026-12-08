@@ -119,10 +119,27 @@ module TestReportKit
 
     def load_configuration
       path = resolve_config_path
-      return unless path
+      return note_working_directory unless path
 
       evaluate_config_file(path)
       puts "TestReportKit: Loaded configuration from #{path}"
+    end
+
+    # `bundle exec` finds the Gemfile from any subdirectory, and rake changes to
+    # the Rakefile's directory -- this command does not move. Started one level
+    # too deep it finds no config file and no specs, and reports a green run of
+    # nothing. It cannot know the directory is wrong (a Gemfile above the project
+    # is a legitimate layout), so it says what it is doing.
+    def note_working_directory
+      gemfile = ENV["BUNDLE_GEMFILE"].to_s
+      return if gemfile.empty?
+
+      bundle_root = File.dirname(absolute_path(gemfile))
+      return if !File.directory?(bundle_root) || File.identical?(bundle_root, Dir.pwd)
+
+      warn "TestReportKit: no config file here, and the bundle's Gemfile is in #{printable(bundle_root)}. " \
+           "The current directory (#{printable(Dir.pwd)}) is taken as the project: config file, spec paths " \
+           "and output are relative to it. Run the command from the project root if that is not what you meant."
     end
 
     # Whatever the file raises is reported as one line naming the file, never as
@@ -131,7 +148,7 @@ module TestReportKit
     # bare `raise Exception`. Only a deliberate `exit` and signals (Ctrl-C) keep
     # their usual meaning.
     def evaluate_config_file(path)
-      load File.expand_path(path)
+      load absolute_path(path)
     rescue SystemExit, SignalException
       raise
     rescue Exception => e # rubocop:disable Lint/RescueException
@@ -163,20 +180,26 @@ module TestReportKit
       message
     end
 
+    # Expanded byte-wise: the path is whatever the command line held and the
+    # directory whatever the file system says, and File.expand_path refuses to
+    # combine two strings whose encodings differ once either has a non-ASCII byte.
+    def absolute_path(path)
+      File.expand_path(path.to_s.b, Dir.pwd.b)
+    end
+
     # Line of the config file the error came from, so the message points at the
     # line to fix. Ruby reports the frame under the file's real path (symlinks
     # resolved) and in the filesystem encoding, hence the byte-wise comparison
     # against both spellings.
     def config_error_line(path, error)
-      absolute_path = File.expand_path(path)
-      real_path = File.realpath(absolute_path)
-      candidates = [absolute_path, real_path].map(&:b)
+      absolute = absolute_path(path)
+      candidates = [absolute, File.realpath(absolute)].map(&:b)
       frame = Array(error.backtrace_locations).find do |location|
         candidates.include?(location.absolute_path.to_s.b)
       end
       frame&.lineno
-    rescue SystemCallError
-      nil
+    rescue SystemCallError, EncodingError
+      nil # the line is a nicety; a path Ruby cannot expand must not hide the real error
     end
 
     # Without a locale (`LC_ALL=C`, bare CI containers) Ruby tags non-ASCII

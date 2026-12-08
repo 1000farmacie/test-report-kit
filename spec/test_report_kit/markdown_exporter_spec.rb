@@ -554,6 +554,68 @@ RSpec.describe TestReportKit::MarkdownExporter do
     end
   end
 
+  describe "names chosen outside the project" do
+    # On a pull request the branch is GITHUB_HEAD_REF: whatever the author named
+    # it. Git allows backticks, "@", "<" and ">" in a branch name.
+    it "keeps a hostile branch name and SHA inside their code spans" do
+      header = with_env("TEST_REPORT_BRANCH" => "fix`@octocat`www.example.com/<b>", "TEST_REPORT_SHA" => "dead`bee\n# x") do
+        exporter.build.lines.find { |line| line.start_with?("Branch:") }.to_s.chomp
+      end
+
+      expect(header).to eq("Branch: `fix'@octocat'www.example.com/<b>` | SHA: `dead'bee # x`")
+    end
+  end
+
+  describe "a test run that did not finish" do
+    let(:run_marker) { "**Test run did not finish**" }
+
+    def build_with(test_run, rspec_summary: metrics[:rspec_summary])
+      described_class.new(metrics: metrics.merge(test_run: test_run, rspec_summary: rspec_summary),
+                          diff_coverage: nil, config: config).build
+    end
+
+    it "says nothing for a passed or a failed run", :aggregate_failures do
+      expect(build_with({ status: :passed, detail: nil, messages: [] })).not_to include(run_marker)
+      expect(build_with({ status: :failed, detail: nil, messages: [] })).not_to include(run_marker)
+      expect(exporter.build).not_to include(run_marker)
+    end
+
+    it "says so under the Overall table, with what RSpec printed in a fence", :aggregate_failures do
+      message = "An error occurred while loading ./spec/a_spec.rb.\r\nNameError: `Foo`\n```\n## Overall\e[0m"
+      md = build_with({ status: :errored, detail: "1 error occurred outside of examples\n## Overall", messages: [message] },
+                      rspec_summary: metrics[:rspec_summary].merge(errors_outside_count: 1))
+      overall = md.split("\n\n---\n\n")[1]
+
+      expect(overall).to include("1 error outside of examples) |")
+      expect(overall).to include("#{run_marker} — `1 error occurred outside of examples ## Overall`\n\n````\n" \
+                                 "An error occurred while loading ./spec/a_spec.rb.\nNameError: `Foo`\n```\n## Overall[0m\n````")
+      expect(md.scan(/^## Overall$/).size).to eq(1) # the quoted one is inside the fence, and not alone on its line
+      expect(md).not_to include("\r")
+    end
+
+    it "has a Tests row even when RSpec left no results", :aggregate_failures do
+      md = build_with({ status: :errored, detail: "RSpec was killed by SIGKILL before it finished (exit code 137)", messages: [] },
+                      rspec_summary: nil)
+
+      expect(md).to include("| Tests | no results |")
+      expect(md).to include("#{run_marker} — `RSpec was killed by SIGKILL before it finished (exit code 137)`")
+    end
+  end
+
+  # The dashboard embeds this text in an HTML element, where the parser turns
+  # CR LF and a lone CR into LF. The file has to be the same text.
+  describe "line endings" do
+    it "writes LF only, whatever a failure message contained" do
+      failures = [{ description: "responds", file: "./spec/a_spec.rb:1",
+                    exception: { class: "RuntimeError", message: "got: HTTP/1.1 500\r\nServer: x\rend", backtrace: [] } }]
+
+      md = described_class.new(metrics: metrics.merge(failed_tests: failures), diff_coverage: nil, config: config).build
+
+      expect(md).to include("got: HTTP/1.1 500\nServer: x\nend")
+      expect(md).not_to include("\r")
+    end
+  end
+
   describe "branch coverage row" do
     it "prints the percentage when branch coverage was collected" do
       expect(exporter.build).to include("| Branch Coverage | 55.0% |")

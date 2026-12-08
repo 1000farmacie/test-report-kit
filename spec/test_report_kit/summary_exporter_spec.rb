@@ -333,6 +333,23 @@ RSpec.describe TestReportKit::SummaryExporter do
       expect(summary["diff_coverage_passed"]).to be(false)
     end
 
+    # failed_examples == 0 is also what a run that never got to its examples has.
+    it "says how the test run ended", :aggregate_failures do
+      metrics[:rspec_summary][:errors_outside_count] = 2
+      metrics[:test_run] = { status: :errored, detail: "2 errors occurred outside of examples", exit_code: 1 }
+
+      exporter.export
+
+      expect(read_summary).to include("test_run_status" => "errored", "errors_outside_of_examples" => 2,
+                                      "rspec_exit_code" => 1, "failed_examples" => 0)
+    end
+
+    it "leaves the run status null for metrics that carry none" do
+      exporter.export
+
+      expect(read_summary).to include("test_run_status" => nil, "rspec_exit_code" => nil)
+    end
+
     # JSON has no Infinity or NaN and JSON.generate raises on them. Unknown is
     # not zero: they become null.
     it "writes the summary even when a number is not finite", :aggregate_failures do

@@ -243,7 +243,7 @@ module TestReportKit
         lines = data.is_a?(Hash) ? data["lines"] : data
         index[path] = lines
         # Also index by relative path suffix
-        relative = path.sub(%r{^#{Regexp.escape(@config.project_root)}/?}, "")
+        relative = utf8(path).sub(%r{^#{Regexp.escape(utf8(@config.project_root))}/?}, "")
         index[relative] = lines
       end
       index

@@ -258,6 +258,23 @@ RSpec.describe TestReportKit::MarkdownExporter do
       end
     end
 
+    context "with exactly one of something" do
+      let(:metrics) do
+        super().merge(
+          rspec_summary: super()[:rspec_summary].merge(example_count: 1, failure_count: 1),
+          pr_metrics: super()[:pr_metrics].merge(related_test_count: 1)
+        )
+      end
+
+      it "writes the singular", :aggregate_failures do
+        exporter.export
+        md = read_report
+        expect(md).to include("| Tests | 1 example (1 failure, 2 pending) |")
+        expect(md).to include("| Related tests | 1 example (")
+        expect(md).not_to match(/\b1 (examples|failures)\b/)
+      end
+    end
+
     context "when there are failing tests" do
       let(:pr_related_failure) do
         {

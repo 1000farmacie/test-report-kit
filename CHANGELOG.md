@@ -50,6 +50,8 @@ Upgrade notes — numbers that change without any change in your code:
   with the remaining examples missing). A green run that exits non-zero afterwards
   (SimpleCov's `minimum_coverage`) is reported as "exited with an error", with complete
   results.
+  Of what RSpec printed, the errors come first and its "Run options" lines are left
+  out: a suite that filters by tag has one per shard, enough to fill the few lines shown.
 - **Branch coverage was always 0% and boot-loaded files were missing** when the host's
   `rails_helper.rb` started SimpleCov. RSpec loads what `.rspec` requires before
   command-line `--require`s, so the host's `SimpleCov.start` ran first and the gem's

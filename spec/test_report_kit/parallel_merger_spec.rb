@@ -303,7 +303,7 @@ RSpec.describe TestReportKit::ParallelMerger do
                       "examples" => [],
                       "summary" => { "duration" => 0.1, "example_count" => 0, "failure_count" => 0, "pending_count" => 0,
                                      "errors_outside_of_examples_count" => 1 },
-                      "messages" => ["An error occurred while loading ./spec/a_spec.rb."])
+                      "messages" => ["\nAn error occurred while loading ./spec/a_spec.rb."])
     end
 
     it "adds them up and keeps what RSpec said, by node", :aggregate_failures do

@@ -177,8 +177,8 @@ module TestReportKit
       end
       if rspec
         errors = rspec[:errors_outside_count].to_i
-        outside = errors.positive? ? ", #{errors} #{errors == 1 ? 'error' : 'errors'} outside of examples" : ""
-        lines << "| Tests | #{rspec[:example_count]} examples (#{rspec[:failure_count]} failures, #{rspec[:pending_count]} pending#{outside}) |"
+        outside = errors.positive? ? ", #{count_of(errors, 'error')} outside of examples" : ""
+        lines << "| Tests | #{count_of(rspec[:example_count], 'example')} (#{count_of(rspec[:failure_count], 'failure')}, #{rspec[:pending_count]} pending#{outside}) |"
         lines << "| Duration | #{rspec[:duration_formatted]} |"
       elsif test_run_errored?
         lines << "| Tests | no results |"
@@ -227,6 +227,11 @@ module TestReportKit
       return nil if reason.empty?
 
       "**Diff coverage: not computed** — #{code_span(shorten(reason, DIFF_REASON_BYTES))}"
+    end
+
+    # "1 example", "2 examples".
+    def count_of(number, noun)
+      "#{number} #{number == 1 ? noun : "#{noun}s"}"
     end
 
     # `text` on a single line: every run of whitespace and control characters,
@@ -296,7 +301,7 @@ module TestReportKit
       lines << "| Files changed | #{pr[:file_count]} |"
       lines << "| Diff Coverage | #{diff_coverage_cell(pr)} |"
       if pr[:related_test_count] > 0
-        lines << "| Related tests | #{pr[:related_test_count]} examples (#{pr[:related_passes]} passed, #{pr[:related_failures]} failed) |"
+        lines << "| Related tests | #{count_of(pr[:related_test_count], 'example')} (#{pr[:related_passes]} passed, #{pr[:related_failures]} failed) |"
         lines << "| Related test time | #{pr[:related_total_test_time_formatted]} |"
       end
 
@@ -378,7 +383,7 @@ module TestReportKit
       if @diff_coverage&.passed == false
         items << "- [ ] **Diff coverage below threshold** (#{@diff_coverage.diff_coverage_pct}% < #{@diff_coverage.threshold}%)"
         @diff_coverage.files.select { |f| f.uncovered_lines.any? }.each do |f|
-          items << "  - #{code_span(one_line(f.path))}: #{f.uncovered_lines.size} uncovered lines"
+          items << "  - #{code_span(one_line(f.path))}: #{count_of(f.uncovered_lines.size, 'uncovered line')}"
         end
       end
 

@@ -256,7 +256,13 @@ module TestReportKit
     MAX_RUN_MESSAGES = 5
     MAX_RUN_MESSAGE_BYTES = 4_000
     ANSI_ESCAPE_RE = /\e\[[0-9;]*[A-Za-z]/
-    private_constant :MAX_RUN_MESSAGES, :MAX_RUN_MESSAGE_BYTES, :ANSI_ESCAPE_RE
+    # "[node] " is what ParallelMerger puts before a shard's message.
+    RUN_OPTIONS_MESSAGE_RE = /\A(?:\[[^\]\n]*\] )?Run options:/
+    # How RSpec opens every error outside of an example: "An error occurred while
+    # loading ./spec/a_spec.rb.", "An error occurred in a `before(:suite)` hook."
+    NON_EXAMPLE_ERROR_RE = /An error occurred/
+    private_constant :MAX_RUN_MESSAGES, :MAX_RUN_MESSAGE_BYTES, :ANSI_ESCAPE_RE,
+                     :RUN_OPTIONS_MESSAGE_RE, :NON_EXAMPLE_ERROR_RE
 
     def test_run
       summary = @rspec.is_a?(Hash) && @rspec["summary"].is_a?(Hash) ? @rspec["summary"] : nil
@@ -338,12 +344,20 @@ module TestReportKit
       "#{number} #{number == 1 ? noun : "#{noun}s"}"
     end
 
+    # The messages that explain a run that went wrong, the ones about an error
+    # first. RSpec files everything it says outside of an example under
+    # "messages": the load error, and also "Run options: include {...}" for any
+    # suite that filters by tag — once per shard in a merged report, which would
+    # fill the few lines shown before the error is reached.
     def run_messages
       messages = @rspec.is_a?(Hash) ? Array(@rspec["messages"]).grep(String) : []
-      messages.first(MAX_RUN_MESSAGES).filter_map do |message|
+      texts = messages.filter_map do |message|
         text = utf8(message).gsub(ANSI_ESCAPE_RE, "").strip
-        next if text.empty?
+        text unless text.empty? || text.match?(RUN_OPTIONS_MESSAGE_RE)
+      end
 
+      errors, others = texts.partition { |text| text.match?(NON_EXAMPLE_ERROR_RE) }
+      (errors + others).first(MAX_RUN_MESSAGES).map do |text|
         text.bytesize > MAX_RUN_MESSAGE_BYTES ? "#{text.byteslice(0, MAX_RUN_MESSAGE_BYTES).scrub('')}…" : text
       end
     end

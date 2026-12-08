@@ -108,7 +108,8 @@ module TestReportKit
         # node and says why in "messages". Dropping them made a broken shard
         # look like a small, green one.
         total_errors += s["errors_outside_of_examples_count"].to_i
-        messages.concat(Array(data["messages"]).grep(String).map { |message| "[#{node}] #{message}" })
+        # RSpec starts these with a blank line; the node name belongs on the first line of text.
+        messages.concat(Array(data["messages"]).grep(String).map { |message| "[#{node}] #{message.lstrip}" })
       end
 
       merged = {

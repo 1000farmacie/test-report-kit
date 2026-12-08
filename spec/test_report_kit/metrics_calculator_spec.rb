@@ -308,6 +308,24 @@ RSpec.describe TestReportKit::MetricsCalculator do
       expect(messages).to all(be_valid_encoding.and(end_with("…")))
       expect(messages.map(&:bytesize)).to all(be <= 4_003)
     end
+
+    # What a merged report of the 1000farmacie suite holds: every shard filters by
+    # tag, so RSpec opens each one with a "Run options" message.
+    it "puts what went wrong before what RSpec merely announced", :aggregate_failures do
+      run_options = %w[capybara-1 capybara-2 capybara-3 capybara-4 specs-1 specs-2].map do |node|
+        "[#{node}] Run options: include {js: true}"
+      end
+      load_error = "[specs-2] An error occurred while loading ./spec/a_spec.rb.\nNameError: uninitialized constant Foo"
+      rspec = { "summary" => { "errors_outside_of_examples_count" => 1 },
+                "messages" => [*run_options, "", "[specs-2] RSpec::Retry: 2nd try ./spec/b_spec.rb:3", load_error] }
+
+      messages = test_run(rspec: rspec)[:messages]
+
+      expect(messages).to eq([load_error, "[specs-2] RSpec::Retry: 2nd try ./spec/b_spec.rb:3"])
+      expect(test_run(rspec: { "summary" => { "errors_outside_of_examples_count" => 1 },
+                               "messages" => ["Run options: exclude {js: true}", "All examples were filtered out"] })[:messages])
+        .to eq(["All examples were filtered out"])
+    end
   end
 
   describe "slowest_tests" do

@@ -231,7 +231,7 @@ module TestReportKit
     end
 
     def find_coverage(absolute_path)
-      relative = absolute_path.sub(%r{^#{Regexp.escape(@config.project_root)}/?}, "")
+      relative = utf8(absolute_path).sub(%r{^#{Regexp.escape(utf8(@config.project_root))}/?}, "")
       @coverage_index[absolute_path] || @coverage_index[relative]
     end
 

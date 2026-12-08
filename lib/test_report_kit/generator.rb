@@ -17,7 +17,10 @@ module TestReportKit
     # What must not appear as written inside the <script type="text/plain"> that
     # carries report.md (see #embedded_markdown): a script closer or a comment
     # opener, with any backslashes an earlier escape put after the "<".
-    EMBEDDED_MARKDOWN_BREAKOUT_RE = %r{<(\\*(?:/script|!--))}i
+    # Letter case is spelled out rather than left to /i: Ruby's /i also matches
+    # "ſ" (U+017F) for "s", which neither the HTML parser nor the JavaScript
+    # regexp that undoes the escape does.
+    EMBEDDED_MARKDOWN_BREAKOUT_RE = %r{<(\\*(?:/[sS][cC][rR][iI][pP][tT]|!--))}
 
     # diff_unavailable_reason: why there is no diff coverage result (nil when there
     # is nothing to explain). Untrusted text: it can quote a branch name and git's
@@ -528,7 +531,7 @@ module TestReportKit
     def test_run
       @metrics[:test_run] || begin
         failures = rspec_summary ? rspec_summary[:failure_count].to_i : 0
-        { status: failures.positive? ? :failed : :passed, detail: nil, messages: [] }
+        { status: failures.positive? ? :failed : :passed, detail: nil, finished: true, messages: [] }
       end
     end
 
@@ -545,6 +548,8 @@ module TestReportKit
 
     # [css class, label] for the header badge.
     def test_run_badge
+      return ["badge-fail", "exited with an error"] if test_run[:status] == :errored && test_run[:finished]
+
       TEST_RUN_BADGES.fetch(test_run[:status], TEST_RUN_BADGES[:unknown])
     end
 

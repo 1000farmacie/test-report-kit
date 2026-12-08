@@ -242,15 +242,54 @@ RSpec.describe TestReportKit::MetricsCalculator do
 
       expect(test_run(rspec: nil, usage: usage))
         .to include(status: :errored, detail: "RSpec was killed by SIGKILL before it finished (exit code 137)", signal: "KILL")
-      expect(test_run(usage: usage.merge("rspec_failed_nodes" => %w[node-1 node-4]))[:detail])
+      # A merge names the nodes that were killed, not every node that exited non-zero.
+      merged = usage.merge("rspec_failed_nodes" => %w[node-1 node-2 node-4], "rspec_killed_nodes" => %w[node-1 node-4])
+      expect(test_run(usage: merged)[:detail])
         .to eq("RSpec was killed by SIGKILL before it finished (exit code 137) — nodes: node-1, node-4")
     end
 
     it "is errored when RSpec exited non-zero without results or without a failure", :aggregate_failures do
       expect(test_run(rspec: nil, usage: { "rspec_exit_code" => 1 }))
         .to include(status: :errored, detail: "RSpec exited with code 1 and left no test results")
-      expect(test_run(usage: { "rspec_exit_code" => 2 }))
-        .to include(status: :errored, detail: "RSpec exited with code 2 although no example failed")
+    end
+
+    # SimpleCov's minimum coverage exits 2 from an at_exit hook, after RSpec has
+    # run and reported everything. That is an error, but not an unfinished run:
+    # the results are complete and must not be called incomplete.
+    it "is errored but finished when RSpec exited non-zero after a complete, green run", :aggregate_failures do
+      run = test_run(usage: { "rspec_exit_code" => 2 })
+
+      expect(run).to include(status: :errored, finished: true)
+      expect(run[:detail]).to start_with("RSpec exited with code 2 after every example ran without a failure")
+      expect(test_run(rspec: nil, usage: { "rspec_exit_code" => 1 })).to include(finished: false)
+      expect(test_run).to include(status: :passed, finished: true)
+    end
+
+    # `exit` reached from an example: RSpec writes its summary and exits 0, the
+    # example has no status, and every later example is missing.
+    it "is errored when an example has no final status", :aggregate_failures do
+      rspec = { "summary" => { "example_count" => 2, "failure_count" => 0 },
+                "examples" => [{ "status" => "passed" }, { "status" => "" }, "junk"] }
+
+      expect(test_run(rspec: rspec, usage: { "rspec_exit_code" => 0 })).to include(
+        status: :errored, finished: false, detail: "1 example did not complete: the process exited inside an example"
+      )
+      rspec["examples"] = [{ "status" => "passed" }, { "status" => "pending" }, { "status" => "failed" }]
+      expect(test_run(rspec: rspec)[:status]).to eq(:passed)
+    end
+
+    # After a merge: a node whose results are missing takes its examples with it.
+    it "is errored when a merged node left no results, even if another node has a failure", :aggregate_failures do
+      rspec = { "summary" => { "example_count" => 5, "failure_count" => 1 }, "_nodes_without_results" => ["node-3"] }
+
+      expect(test_run(rspec: rspec, usage: { "rspec_exit_code" => 1, "rspec_failed_nodes" => %w[node-1 node-3] }))
+        .to include(status: :errored, finished: false, detail: "1 node left no test results — node: node-3")
+    end
+
+    it "puts errors outside of examples before failing examples" do
+      rspec = { "summary" => { "example_count" => 5, "failure_count" => 2, "errors_outside_of_examples_count" => 1 } }
+
+      expect(test_run(rspec: rspec)).to include(status: :errored, detail: "1 error occurred outside of examples")
     end
 
     it "is unknown when there are no results and nothing says why", :aggregate_failures do

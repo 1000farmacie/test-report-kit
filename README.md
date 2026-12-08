@@ -251,7 +251,7 @@ All written to `output_dir` (default `tmp/test_report/`):
 |--------|---------|
 | `passed` | Every example ran and none failed |
 | `failed` | At least one example failed |
-| `errored` | RSpec did not finish: a spec file failed to load (RSpec runs no example and counts an "error outside of examples"), the process was killed (out of memory), or it exited non-zero although no example failed |
+| `errored` | RSpec did not finish: a spec file failed to load (RSpec runs no example and counts an "error outside of examples"), the process was killed (out of memory), it exited inside an example (`exit` reached from code under test), or a merged shard left no results. Also: RSpec finished and then exited non-zero although no example failed, as SimpleCov's `minimum_coverage` does — the report then says "exited with an error", not "did not finish" |
 | `unknown` | There are no test results (for instance `generate` without a run) |
 
 For `errored` the report says why and quotes what RSpec printed. In a merged report a shard that ran nothing stays in the Parallel tab, marked with how it ended. `summary.json` also carries `errors_outside_of_examples` and `rspec_exit_code`.

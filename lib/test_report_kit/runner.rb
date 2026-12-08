@@ -248,9 +248,10 @@ module TestReportKit
         env["RD_PROF"] = "1"
       end
 
-      rspec_args = []
+      # Options before paths: with POSIXLY_CORRECT set, RSpec's option parser stops
+      # at the first path and would take "--format" for a spec file.
+      rspec_args = ["--format", "json", "--out", File.join(@config.output_dir, "rspec_results.json")]
       rspec_args += ENV["TEST_REPORT_SPECS"].split if ENV["TEST_REPORT_SPECS"]
-      rspec_args += ["--format", "json", "--out", File.join(@config.output_dir, "rspec_results.json")]
       # That JSON formatter is the only one RSpec gets from here, and it writes to a file.
       # RSpec adds its default `progress` formatter only when no formatter at all was
       # given, and a `--format` line in the project's `.rspec` is replaced by the

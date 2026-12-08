@@ -68,7 +68,8 @@ module TestReportKit
         # Line endings are LF throughout: a CR in a failure message (an HTTP
         # response, a mail body) would not survive the HTML parser anyway, and
         # the copy embedded in the dashboard has to be this file exactly.
-        body = utf8(sections.compact.join("\n\n---\n\n")).gsub(/\r\n?/, "\n")
+        # NUL goes for the same reason: the parser replaces it.
+        body = utf8(sections.compact.join("\n\n---\n\n")).gsub(/\r\n?/, "\n").delete("\u0000")
         truncate(body)
       end
     end
@@ -193,14 +194,16 @@ module TestReportKit
 
     # Says, in the part of the report that survives truncation, that the numbers
     # come from a run that did not finish -- a spec file that failed to load, or
-    # an RSpec process that was killed. "0 failures" alone reads as a pass. What
+    # an RSpec process that was killed -- or from one that finished and then
+    # exited non-zero. "0 failures" alone reads as a pass. What
     # RSpec printed about it follows in a fenced block; like the reason above it
     # is untrusted text, and nothing inside a code span or a fence is markup.
     def test_run_notice
       return nil unless test_run_errored?
 
       run = @metrics[:test_run]
-      lines = ["**Test run did not finish** — #{code_span(shorten(one_line(run[:detail]), DIFF_REASON_BYTES))}"]
+      heading = run[:finished] ? "Test process exited with an error" : "Test run did not finish"
+      lines = ["**#{heading}** — #{code_span(shorten(one_line(run[:detail]), DIFF_REASON_BYTES))}"]
       Array(run[:messages]).each do |message|
         text = utf8(message).gsub(/[[:cntrl:]&&[^\n\t]]/, "")
         fence = fence_for(text)
@@ -406,8 +409,17 @@ module TestReportKit
     def blob_url(path, line: nil)
       return nil if github_base.empty? || sha.to_s.empty?
 
-      url = "#{github_base}/blob/#{sha}/#{path}"
-      line ? "#{url}#L#{line}" : url
+      # The URL is pasted between the parentheses of a markdown link, and a file
+      # name is as free as a branch name: a ")" in it would end the link and put
+      # the rest of the name on the page as markdown. Hence the encoding.
+      url = "#{github_base}/blob/#{url_segment(sha)}/#{utf8(path).split('/').map { |segment| url_segment(segment) }.join('/')}"
+      line_number = line.to_s[/\A\d+\z/]
+      line_number ? "#{url}#L#{line_number}" : url
+    end
+
+    # Percent-encodes everything but RFC 3986's unreserved characters.
+    def url_segment(text)
+      utf8(text).gsub(/[^A-Za-z0-9._~-]/) { |char| char.bytes.map { |byte| format("%%%02X", byte) }.join }
     end
 
     # Per-file anchor on the PR "Files changed" tab: `diff-` + SHA256(new path).

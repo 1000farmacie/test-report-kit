@@ -402,6 +402,14 @@ RSpec.describe TestReportKit::Generator do
       end
     end
 
+    # Ruby's /i matches "ſ" (U+017F) for "s"; the HTML parser and the JavaScript
+    # regexp that undoes the escape do not. Escaping it would not be undone.
+    it "leaves a look-alike of the script closer alone" do
+      generator.instance_variable_set(:@markdown_content, "a</\u017Fcript>b")
+
+      expect(generator.send(:embedded_markdown)).to eq("a</\u017Fcript>b")
+    end
+
     it "undoes the escape in the download handler" do
       handler = <<~'JS'.chomp
         md.textContent.replace(/<\\(\\*(?:\/script|!--))/gi, '<$1')
@@ -463,6 +471,18 @@ RSpec.describe TestReportKit::Generator do
       end
     end
 
+    # SimpleCov's minimum coverage fails the process after a complete, green run.
+    context "when RSpec finished and then exited non-zero" do
+      let(:test_run) { { status: :errored, finished: true, detail: "RSpec exited with code 2 after every example ran", messages: [] } }
+
+      it "does not call the results incomplete", :aggregate_failures do
+        expect(html).to include('<span class="badge badge-fail">exited with an error</span>')
+        expect(html).to include("<strong>The test process exited with an error.</strong> RSpec exited with code 2 after every example ran.")
+        expect(html).not_to include("did not finish")
+        expect(html).not_to include("Results below are incomplete")
+      end
+    end
+
     context "when there are no test results" do
       let(:test_run) { { status: :unknown, detail: nil, messages: [] } }
 
@@ -477,6 +497,37 @@ RSpec.describe TestReportKit::Generator do
                                  data_loader: data_loader, config: config)
 
       expect(bare.send(:test_run)[:status]).to eq(metrics[:rspec_summary][:failure_count].to_i.positive? ? :failed : :passed)
+    end
+  end
+
+  # A ratchet for the templates: a value read straight from a JSON artifact
+  # (string-keyed hashes: profiler suites, resource usage, parallel info) is
+  # printed through h() or a helper, never bare.
+  describe "values from JSON artifacts in the templates" do
+    it "are never printed without a helper", :aggregate_failures do
+      Dir[File.join(described_class::TEMPLATE_DIR, "*.erb")].each do |template|
+        bare = File.read(template, encoding: "UTF-8").scan(/<%=\s*((?:suite|ru|pi|n|ep|parallel_info)\[[^%]*)%>/).flatten
+        printed = bare.reject { |code| code =~ /\?|\.to_f|\.to_i/ } # conditions that pick a literal, numeric coercions
+
+        expect(printed).to be_empty, "#{File.basename(template)} prints #{printed.inspect} unescaped"
+      end
+    end
+
+    it "escapes a string where a count or a time is expected", :aggregate_failures do
+      tag = "<img src=x onerror=1>"
+      allow(data_loader).to receive(:resource_usage_data)
+        .and_return("peak_memory_mb" => 10, "cpu_user_seconds" => tag, "cpu_system_seconds" => tag)
+      allow(data_loader).to receive(:parallel_info_data).and_return(
+        "node_count" => tag, "wall_clock_seconds" => 1.0, "total_cpu_seconds" => 1.0, "efficiency" => tag, "balance" => [],
+        "nodes" => [{ "node" => "n", "examples" => tag, "duration" => 1.0, "failures" => tag, "slowest_test" => "s",
+                      "slowest_duration" => tag, "exit_code" => 1, "signal" => tag }]
+      )
+      hostile = metrics.merge(rspec_summary: metrics[:rspec_summary].merge(pending_count: tag, example_count: tag))
+      html = described_class.new(metrics: hostile, diff_coverage: diff_coverage, data_loader: data_loader, config: config)
+                            .then { |generator| generator.generate && read_html }
+
+      expect(html).not_to include(tag)
+      expect(html.scan("&lt;img src=x onerror=1&gt;").size).to be >= 9
     end
   end
 
@@ -667,6 +718,23 @@ RSpec.describe TestReportKit::Generator do
 
         expect(bar_widths).to eq(%w[0 0])
         expect(parallel_tab).to include("node_1").and include("node_2")
+      end
+    end
+
+    # A node that ran nothing is the one a reader has to find.
+    context "when a node did not finish" do
+      let(:nodes) do
+        [super()[0].merge("exit_code" => 0, "signal" => nil),
+         super()[1].merge("examples" => 0, "exit_code" => 137, "signal" => "KILL<b>"),
+         { "node" => "node_3", "examples" => 0, "duration" => 0.0, "failures" => 0, "exit_code" => 1, "signal" => nil },
+         { "node" => "node_4", "examples" => 7, "duration" => 0.0, "failures" => 2, "exit_code" => 1, "signal" => nil }]
+      end
+
+      it "marks it with how it ended, and only it", :aggregate_failures do
+        expect(visible_text(parallel_tab)).to include("node_2 · killed (SIGKILL&lt;b&gt;)")
+        expect(visible_text(parallel_tab)).to include("node_3 · exit 1, no examples run")
+        expect(parallel_tab).not_to include("KILL<b>")
+        expect(visible_text(parallel_tab)).not_to match(/node_1 ·|node_4 ·/)
       end
     end
 

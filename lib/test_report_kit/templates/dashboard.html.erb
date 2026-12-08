@@ -216,9 +216,13 @@
   </div>
 
   <% if test_run[:status] == :errored -%>
-  <!-- TEST RUN DID NOT FINISH -->
+  <!-- TEST RUN DID NOT FINISH, OR FAILED AFTER IT DID -->
   <div class="run-alert" id="run-alert">
+    <% if test_run[:finished] -%>
+    <strong>The test process exited with an error.</strong> <%= h(test_run[:detail]) %>.
+    <% else -%>
     <strong>The test run did not finish.</strong> <%= h(test_run[:detail]) %>. Results below are incomplete.
+    <% end -%>
     <% (test_run[:messages] || []).each do |message| -%>
     <pre><%= h(message) %></pre>
     <% end -%>

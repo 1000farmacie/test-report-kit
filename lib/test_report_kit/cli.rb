@@ -157,7 +157,9 @@ module TestReportKit
 
     def resolve_config_path
       if @config_path
-        raise UsageError, "config file not found: #{@config_path}" unless File.file?(@config_path)
+        # Checked under the path that is loaded: a quoted "~/x.rb" is expanded by
+        # File.expand_path, not by the shell.
+        raise UsageError, "config file not found: #{printable(@config_path)}" unless File.file?(absolute_path(@config_path))
 
         @config_path
       else
@@ -206,7 +208,12 @@ module TestReportKit
     # command-line arguments as binary, although the bytes are UTF-8 on any
     # current system. Left like that they cannot be combined with other text.
     # Only the tag changes, never the bytes, so file lookups are unaffected.
+    #
+    # With a UTF-8 locale an argument that is not valid UTF-8 (a Latin-1 file
+    # name) arrives tagged UTF-8 all the same, and OptionParser raises on it. It
+    # is handed on as binary, the shape the rest of this class already handles.
     def utf8_argument(argument)
+      return argument.b unless argument.valid_encoding?
       return argument unless [Encoding::BINARY, Encoding::US_ASCII].include?(argument.encoding)
 
       retagged = argument.dup.force_encoding(Encoding::UTF_8)
@@ -217,6 +224,9 @@ module TestReportKit
     def printable(text)
       text = text.to_s
       return text.scrub if text.encoding == Encoding::UTF_8
+      # Bytes without an encoding are UTF-8 on any current system; transcoding
+      # them would turn every non-ASCII character into U+FFFD.
+      return text.dup.force_encoding(Encoding::UTF_8).scrub if [Encoding::BINARY, Encoding::US_ASCII].include?(text.encoding)
 
       text.encode(Encoding::UTF_8, invalid: :replace, undef: :replace)
     rescue EncodingError

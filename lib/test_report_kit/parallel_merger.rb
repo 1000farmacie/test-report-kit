@@ -85,11 +85,14 @@ module TestReportKit
       messages = []
       total_duration = total_examples = total_failures = total_pending = total_errors = 0
 
+      reporting_nodes = []
+
       files.each do |f|
         data = read_json(f)
         next unless data
 
         node = node_name(File.dirname(f).sub(/\/tmp\/test_report$/, ""))
+        reporting_nodes << node
 
         hashes(data["examples"]).each do |e|
           e["_node"] = node
@@ -120,6 +123,11 @@ module TestReportKit
         }
       }
       merged["messages"] = messages if messages.any?
+      # Nodes whose results are missing, empty or unreadable (a killed process, a
+      # crash before RSpec started). Their examples are simply absent from the
+      # totals above, which would otherwise read as a smaller, complete run.
+      silent_nodes = @dirs.map { |dir| node_name(dir) }.uniq - reporting_nodes
+      merged["_nodes_without_results"] = silent_nodes.sort if silent_nodes.any?
       write_merged("rspec_results.json", merged)
     end
 
@@ -309,7 +317,8 @@ module TestReportKit
       {
         "rspec_exit_code" => @node_exits.values.map { |exit| exit["exit_code"] }.max,
         "rspec_signal" => failed.values.filter_map { |exit| exit["signal"] }.first,
-        "rspec_failed_nodes" => failed.keys.sort
+        "rspec_failed_nodes" => failed.keys.sort,
+        "rspec_killed_nodes" => failed.select { |_node, exit| exit["signal"] }.keys.sort
       }
     end
 

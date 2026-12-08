@@ -54,7 +54,7 @@ rake test_report:full   (or: bundle exec test_report_kit full — no Rails boot)
 - **Railtie** auto-loads rake tasks when the gem is in a Rails Gemfile. No manual require needed.
 - **Two entry points, one implementation.** The rake tasks need `:environment` (Rails boot); `exe/test_report_kit` does not. Both call `TestReportKit.run!` / `TestReportKit.merge!`.
 - **Gates fail closed.** An enabled `fail_on_*` gate that cannot be evaluated (no coverage data, unreadable summary, diff not computable) fails the run. `DiffCoverage#unavailable_reason` is what tells "nothing to check" (nil) from "could not tell" (String).
-- **"0 failures" is not "all passing".** `MetricsCalculator#test_run` gives `:passed` / `:failed` / `:errored` / `:unknown` from RSpec's `errors_outside_of_examples_count` and the exit code and signal the runner stores in `resource_usage.json`. Every writer (badge, `report.md`, `summary.json`) goes through it; never judge a run by `failure_count` alone.
+- **"0 failures" is not "all passing".** `MetricsCalculator#test_run` gives `:passed` / `:failed` / `:errored` / `:unknown` from RSpec's `errors_outside_of_examples_count` and the exit code and signal the runner stores in `resource_usage.json`. `finished: true` with `:errored` means the results are complete and the process failed afterwards (SimpleCov's `minimum_coverage`); never word that as "did not finish". Every writer (badge, `report.md`, `summary.json`) goes through it; never judge a run by `failure_count` alone.
 - **Unknown is not zero.** `branch_coverage_pct` and `peak_memory_mb` are nil / JSON `null` when not measured, and render as "—" or are left out.
 
 ## File Layout

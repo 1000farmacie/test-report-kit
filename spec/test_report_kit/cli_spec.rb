@@ -254,6 +254,17 @@ RSpec.describe TestReportKit::CLI do
 
     before { allow(TestReportKit).to receive(:run!).and_return(0) }
 
+    it "prints a non-ASCII directory name as it is", :aggregate_failures do
+      nested = File.join(project_dir, "caffè", "app")
+      FileUtils.mkdir_p(nested)
+      ENV["BUNDLE_GEMFILE"] = write_project_file(File.join("caffè", "Gemfile"), "")
+
+      result = Dir.chdir(nested) { run_cli("generate") }
+
+      expect(result.stderr).to include("caffè")
+      expect(result.stderr).not_to include("\uFFFD")
+    end
+
     it "says which directory it takes as the project", :aggregate_failures do
       result = Dir.chdir(subdirectory) { run_cli("generate") }
 
@@ -602,6 +613,39 @@ RSpec.describe TestReportKit::CLI do
       expect(result.status).to eq(0)
       expect(TestReportKit.configuration.project_name).to eq("from_non_ascii_path")
       expect(result.stdout.dup.force_encoding("UTF-8")).to include("Loaded configuration from cfgé/settings.rb")
+    end
+
+    # With a UTF-8 locale the same argument arrives tagged UTF-8 (and invalid),
+    # which OptionParser's regexps refuse with an ArgumentError.
+    it "takes a path that is tagged UTF-8 but is not", :aggregate_failures do
+      latin1_directory = "cfg\xE9".b
+      begin
+        FileUtils.mkdir_p(latin1_directory)
+      rescue SystemCallError
+        skip "this filesystem only accepts UTF-8 file names"
+      end
+      File.write(File.join(latin1_directory, "settings.rb"), "TestReportKit.configure { |c| c.project_name = 'latin' }\n")
+      allow(TestReportKit).to receive(:run!).and_return(0)
+
+      result = run_cli("generate", "--config", "#{latin1_directory}/settings.rb".dup.force_encoding(Encoding::UTF_8))
+
+      expect(result.status).to eq(0)
+      expect(TestReportKit.configuration.project_name).to eq("latin")
+    end
+
+    # Quoted on the command line, "~" reaches the command unexpanded. The file
+    # that is checked has to be the file that is loaded.
+    it "expands ~ in --config the same way for the check and for the load", :aggregate_failures do
+      allow(TestReportKit).to receive(:run!).and_return(0)
+      saved_home = ENV.fetch("HOME", nil)
+      ENV["HOME"] = project_dir
+      write_config("home_settings.rb", "from home")
+
+      expect(run_cli("generate", "--config", "~/home_settings.rb").status).to eq(0)
+      expect(TestReportKit.configuration.project_name).to eq("from home")
+      expect(run_cli("generate", "--config", "~/missing.rb").stderr).to include("config file not found: ~/missing.rb")
+    ensure
+      saved_home ? ENV["HOME"] = saved_home : ENV.delete("HOME")
     end
 
     it "does not raise when neither the path nor the error message is valid UTF-8", :aggregate_failures do

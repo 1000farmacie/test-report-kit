@@ -566,6 +566,55 @@ RSpec.describe TestReportKit::MarkdownExporter do
     end
   end
 
+  # A file name is as free as a branch name, and a link target sits between
+  # parentheses: ")" used to end the link and leave the rest as markdown.
+  describe "hostile file names" do
+    let(:config) do
+      TestReportKit.configure do |c|
+        c.output_dir = tmpdir
+        c.github_url = "https://github.com/acme/widgets"
+      end
+      TestReportKit.configuration
+    end
+    let(:source) { "app/z) @octocat **pwned** [x](https://evil.example) | pipe `tick`.rb" }
+    let(:spec_file) { "./spec/y) **pwned** | `t`_spec.rb:3" }
+    let(:hostile_metrics) do
+      metrics.merge(
+        failed_tests: [{ description: "fails", file: spec_file, exception: nil }],
+        pr_metrics: metrics[:pr_metrics].merge(files: [{ path: source, coverage_pct: 0.0, uncovered: 2, not_loaded: false }])
+      )
+    end
+    let(:hostile_diff) do
+      diff_coverage.files.first.path = source
+      diff_coverage
+    end
+    let(:md) do
+      with_env("TEST_REPORT_SHA" => "abc) **sha** [l](https://evil.example)") do
+        described_class.new(metrics: hostile_metrics, diff_coverage: hostile_diff, config: config).build
+      end
+    end
+    # Everything on the page that is not inside a code span or a link target.
+    let(:live_text) { md.gsub(/`[^`\n]*`/, "").gsub(/\]\([^)\s]*\)/, "]") }
+
+    it "leaves nothing of them outside code spans and link targets", :aggregate_failures do
+      expect(live_text).not_to include("pwned")
+      expect(live_text).not_to include("evil.example")
+      expect(live_text).not_to include("**sha**")
+      expect(md).not_to match(/\]\([^)\n]*[ <>|`]/) # no link target holds a space, a pipe, a bracket or a backtick
+    end
+
+    it "percent-encodes the path and the SHA in link targets", :aggregate_failures do
+      expect(md).to include("/blob/abc%29%20%2A%2Asha%2A%2A%20%5Bl%5D%28https%3A%2F%2Fevil.example%29/spec/y%29%20%2A%2Apwned%2A%2A%20%7C%20%60t%60_spec.rb#L3)")
+      expect(md).to include("### [`./spec/y) **pwned** | 't'_spec.rb:3`](")
+    end
+
+    it "keeps the Files changed row at three cells" do
+      row = md.lines.find { |line| line.start_with?("| [") && line.include?("pwned") }
+
+      expect(row.gsub("\\|", "").count("|")).to eq(4)
+    end
+  end
+
   describe "a test run that did not finish" do
     let(:run_marker) { "**Test run did not finish**" }
 
@@ -593,6 +642,13 @@ RSpec.describe TestReportKit::MarkdownExporter do
       expect(md).not_to include("\r")
     end
 
+    it "does not call a finished run unfinished when only the exit code is wrong", :aggregate_failures do
+      md = build_with({ status: :errored, finished: true, detail: "RSpec exited with code 2 after every example ran", messages: [] })
+
+      expect(md).to include("**Test process exited with an error** — `RSpec exited with code 2 after every example ran`")
+      expect(md).not_to include(run_marker)
+    end
+
     it "has a Tests row even when RSpec left no results", :aggregate_failures do
       md = build_with({ status: :errored, detail: "RSpec was killed by SIGKILL before it finished (exit code 137)", messages: [] },
                       rspec_summary: nil)
@@ -604,6 +660,17 @@ RSpec.describe TestReportKit::MarkdownExporter do
 
   # The dashboard embeds this text in an HTML element, where the parser turns
   # CR LF and a lone CR into LF. The file has to be the same text.
+  describe "NUL bytes" do
+    it "drops them: the HTML parser would replace them in the embedded copy" do
+      failures = [{ description: "responds", file: "./spec/a_spec.rb:1",
+                    exception: { class: "RuntimeError", message: "binary\u0000payload", backtrace: [] } }]
+
+      md = described_class.new(metrics: metrics.merge(failed_tests: failures), diff_coverage: nil, config: config).build
+
+      expect(md).to include("binarypayload")
+    end
+  end
+
   describe "line endings" do
     it "writes LF only, whatever a failure message contained" do
       failures = [{ description: "responds", file: "./spec/a_spec.rb:1",
@@ -911,7 +978,7 @@ RSpec.describe TestReportKit::MarkdownExporter do
         end.not_to raise_error
 
         expect(md).to be_valid_encoding
-        expect(md).to include("### [`./spec/models/caf\uFFFD_spec.rb:7`](https://github.com/acme/widgets/blob/deadbee/spec/models/caf\uFFFD_spec.rb#L7)")
+        expect(md).to include("### [`./spec/models/caf\uFFFD_spec.rb:7`](https://github.com/acme/widgets/blob/deadbee/spec/models/caf%EF%BF%BD_spec.rb#L7)")
       end
     end
   end

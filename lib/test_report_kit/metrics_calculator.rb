@@ -260,43 +260,82 @@ module TestReportKit
 
     def test_run
       summary = @rspec.is_a?(Hash) && @rspec["summary"].is_a?(Hash) ? @rspec["summary"] : nil
-      errors = summary ? summary["errors_outside_of_examples_count"].to_i : 0
-      failures = summary ? summary["failure_count"].to_i : 0
-      exit_code = @resource_usage["rspec_exit_code"]
-      exit_code = nil unless exit_code.is_a?(Integer)
-      signal = @resource_usage["rspec_signal"]
-      signal = signal.is_a?(String) && !signal.empty? ? utf8(signal) : nil
-      nodes = Array(@resource_usage["rspec_failed_nodes"]).grep(String).map { |name| utf8(name) }
-
-      status, detail = test_run_verdict(summary, errors, failures, exit_code, signal)
-      detail = "#{detail} — #{nodes.size == 1 ? 'node' : 'nodes'}: #{nodes.join(', ')}" if status == :errored && nodes.any?
+      facts = {
+        summary: summary,
+        errors: summary ? summary["errors_outside_of_examples_count"].to_i : 0,
+        failures: summary ? summary["failure_count"].to_i : 0,
+        unfinished: unfinished_example_count,
+        silent_nodes: node_names(@rspec.is_a?(Hash) ? @rspec["_nodes_without_results"] : nil),
+        exit_code: @resource_usage["rspec_exit_code"].is_a?(Integer) ? @resource_usage["rspec_exit_code"] : nil,
+        signal: @resource_usage["rspec_signal"].is_a?(String) && !@resource_usage["rspec_signal"].empty? ? utf8(@resource_usage["rspec_signal"]) : nil
+      }
+      status, detail, finished = test_run_verdict(facts)
 
       {
         status: status,
         detail: detail,
-        errors_outside_count: errors,
-        exit_code: exit_code,
-        signal: signal,
+        # false: the results are incomplete. true with :errored: every example
+        # has a result, and the process failed afterwards (an at_exit hook).
+        finished: finished,
+        errors_outside_count: facts[:errors],
+        exit_code: facts[:exit_code],
+        signal: facts[:signal],
         messages: status == :errored ? run_messages : []
       }
     end
 
-    def test_run_verdict(summary, errors, failures, exit_code, signal)
+    # [status, detail, finished]. Order matters: what makes the results
+    # incomplete comes before what the examples themselves say, so a failing
+    # example on one node cannot hide a node that never reported.
+    def test_run_verdict(facts)
+      exit_code = facts[:exit_code]
       failed_exit = exit_code && !exit_code.zero?
 
-      if signal
-        [:errored, "RSpec was killed by SIG#{signal} before it finished (exit code #{exit_code || '?'})"]
-      elsif errors.positive?
-        [:errored, "#{errors} #{errors == 1 ? 'error' : 'errors'} occurred outside of examples"]
-      elsif summary.nil?
-        failed_exit ? [:errored, "RSpec exited with code #{exit_code} and left no test results"] : [:unknown, nil]
-      elsif failures.positive?
-        [:failed, nil]
+      if facts[:signal]
+        nodes = node_names(@resource_usage["rspec_killed_nodes"])
+        [:errored, with_nodes("RSpec was killed by SIG#{facts[:signal]} before it finished (exit code #{exit_code || '?'})", nodes), false]
+      elsif facts[:errors].positive?
+        [:errored, "#{count_of(facts[:errors], 'error')} occurred outside of examples", false]
+      elsif facts[:silent_nodes].any?
+        [:errored, with_nodes("#{count_of(facts[:silent_nodes].size, 'node')} left no test results", facts[:silent_nodes]), false]
+      elsif facts[:unfinished].positive?
+        [:errored, "#{count_of(facts[:unfinished], 'example')} did not complete: the process exited inside an example", false]
+      elsif facts[:summary].nil?
+        failed_exit ? [:errored, "RSpec exited with code #{exit_code} and left no test results", false] : [:unknown, nil, false]
+      elsif facts[:failures].positive?
+        [:failed, nil, true]
       elsif failed_exit
-        [:errored, "RSpec exited with code #{exit_code} although no example failed"]
+        nodes = node_names(@resource_usage["rspec_failed_nodes"])
+        [:errored, with_nodes("RSpec exited with code #{exit_code} after every example ran without a failure " \
+                              "(an at_exit hook can do this: SimpleCov's minimum coverage, for one)", nodes), true]
       else
-        [:passed, nil]
+        [:passed, nil, true]
       end
+    end
+
+    # RSpec gives an example one of three final statuses. One without any is an
+    # example the process exited in (`exit` reached from code under test): RSpec
+    # still writes its summary and exits 0, with every later example missing.
+    FINAL_EXAMPLE_STATUSES = %w[passed failed pending].freeze
+    private_constant :FINAL_EXAMPLE_STATUSES
+
+    def unfinished_example_count
+      examples = @rspec.is_a?(Hash) ? @rspec["examples"] : nil
+      return 0 unless examples.is_a?(Array)
+
+      examples.count { |example| example.is_a?(Hash) && !FINAL_EXAMPLE_STATUSES.include?(example["status"]) }
+    end
+
+    def node_names(value)
+      Array(value).grep(String).map { |name| utf8(name) }
+    end
+
+    def with_nodes(detail, nodes)
+      nodes.empty? ? detail : "#{detail} — #{nodes.size == 1 ? 'node' : 'nodes'}: #{nodes.join(', ')}"
+    end
+
+    def count_of(number, noun)
+      "#{number} #{number == 1 ? noun : "#{noun}s"}"
     end
 
     def run_messages

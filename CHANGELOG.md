@@ -45,7 +45,11 @@ Upgrade notes — numbers that change without any change in your code:
   (`rspec_exit_code`, `rspec_signal` in `resource_usage.json`), and the dashboard,
   `report.md` and `summary.json` (`test_run_status`, `errors_outside_of_examples`,
   `rspec_exit_code`) say that the run did not finish, why, and what RSpec printed. A
-  merged report keeps the shard in the Parallel tab.
+  merged report keeps the shard in the Parallel tab and names it. The same goes for a
+  run that stops inside an example (`exit` reached from code under test: RSpec exits 0
+  with the remaining examples missing). A green run that exits non-zero afterwards
+  (SimpleCov's `minimum_coverage`) is reported as "exited with an error", with complete
+  results.
 - **Branch coverage was always 0% and boot-loaded files were missing** when the host's
   `rails_helper.rb` started SimpleCov. RSpec loads what `.rspec` requires before
   command-line `--require`s, so the host's `SimpleCov.start` ran first and the gem's
@@ -97,12 +101,15 @@ Upgrade notes — numbers that change without any change in your code:
   written as `null`.
 - **A branch name with backticks** (on a pull request the name is the author's choice)
   left its code span in `report.md`, so part of it was rendered as markdown in the PR
-  comment. Branch, SHA and file paths are now written the same safe way as other
-  untrusted text.
+  comment; a file name with `)` did the same through its link. Branch, SHA and file
+  paths are written as code spans, and link targets are percent-encoded.
+- **`TEST_REPORT_SPECS` with `POSIXLY_CORRECT` set** made RSpec load `--format` as a spec
+  file. Options now come before the paths.
 - **Numbers read from JSON artifacts were printed unescaped** in about twenty places of
   the dashboard. A string in their place could inject markup.
-- **A carriage return in a failure message** made the markdown downloaded from the
-  dashboard differ from `report.md`. The report uses LF throughout.
+- **A carriage return or a NUL byte in a failure message** made the markdown downloaded
+  from the dashboard differ from `report.md`. The report uses LF throughout and drops
+  NUL.
 - **The standalone command could not load a config file** whose path was not valid UTF-8
   from a directory with a non-ASCII name, and the rake tasks crashed in such a directory
   when no UTF-8 locale was set.

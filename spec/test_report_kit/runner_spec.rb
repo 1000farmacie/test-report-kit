@@ -628,7 +628,7 @@ RSpec.describe TestReportKit::Runner do
         expect(argv[3]).to eq("-e")
         expect(argv[4]).to include("require ARGV.shift").and include('Gem.bin_path("rspec-core", "rspec")')
         expect(argv.drop(5)).to eq(
-          ["--", File.expand_path(init_path), "spec/models", "spec/jobs", "--format", "json", "--out", results_path]
+          ["--", File.expand_path(init_path), "--format", "json", "--out", results_path, "spec/models", "spec/jobs"]
         )
         expect(argv).not_to include("--require")
         expect(env).to include("TEST_REPORT_KIT_SIMPLECOV" => "1")
@@ -859,7 +859,7 @@ RSpec.describe TestReportKit::Runner do
         capture_io { runner.send(:run_rspec, profiling: false, coverage: true) }
         title = File.read(File.join(tmpdir, "process_title.log"), encoding: "UTF-8").scrub
 
-        expect(title).to match(%r{/rspec spec/title_spec\.rb --format json --out #{Regexp.escape(results_path)}\z})
+        expect(title).to match(%r{/rspec --format json --out #{Regexp.escape(results_path)} spec/title_spec\.rb\z})
       end
     end
 
@@ -951,6 +951,25 @@ RSpec.describe TestReportKit::Runner do
         expect(report).to include("1 error outside of examples) |")
         expect(report).to include("MissingConstantOfBrokenSpec")
       end
+    end
+  end
+
+  # A run that dies before RSpec opens its output file (a LoadError in a
+  # helper, an out-of-memory kill at boot) must not be reported with the
+  # results the previous run left in the output directory.
+  describe "results left by a previous run" do
+    let(:runner) { described_class.new(config, mode: :coverage) }
+    let(:results_path) { File.join(config.output_dir, "rspec_results.json") }
+
+    it "are removed before RSpec starts" do
+      FileUtils.mkdir_p(config.output_dir)
+      File.write(results_path, JSON.generate("summary" => { "example_count" => 3, "failure_count" => 0 }))
+      died_at_boot = instance_double(Process::Status, signaled?: false, exitstatus: 1)
+      allow(runner).to receive(:stream_rspec).and_return([died_at_boot, nil])
+
+      capture_io { runner.send(:run_rspec, profiling: false, coverage: false) }
+
+      expect(File).not_to exist(results_path)
     end
   end
 

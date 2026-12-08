@@ -17,7 +17,7 @@ module TestReportKit
                   :fail_on_diff_coverage,
                   :simplecov_track_files,
                   :branch_coverage
-    attr_writer :output_dir, :project_root
+    attr_reader :output_dir, :project_root
 
     def initialize
       @project_name             = nil
@@ -31,7 +31,7 @@ module TestReportKit
       # Accepted for compatibility; nothing reads it. The cascade suggestions on
       # the Factory Health tab use fixed ratios (3x "high", 5x "critical").
       @factory_cascade_threshold = 10
-      @project_root             = Dir.pwd
+      @project_root             = path_text(Dir.pwd)
       @github_url               = nil
       @github_pr_number         = nil
       @event_prof_event         = "factory.create"
@@ -49,16 +49,18 @@ module TestReportKit
       @branch_coverage          = true
     end
 
-    # Both paths are handed out tagged as UTF-8. Without a UTF-8 locale Ruby tags
+    # Both paths are stored tagged as UTF-8. Without a UTF-8 locale Ruby tags
     # Dir.pwd (and so every path built from it) as ASCII-8BIT or US-ASCII, and a
     # directory with a non-ASCII name then raises Encoding::CompatibilityError
     # the first time it is joined with UTF-8 text -- a status line is enough.
-    def output_dir
-      path_text(@output_dir)
+    # Retagged when assigned, not when read: the reader returns the stored
+    # string, so `config.output_dir << "/shard-2"` still changes the setting.
+    def output_dir=(path)
+      @output_dir = path_text(path)
     end
 
-    def project_root
-      path_text(@project_root)
+    def project_root=(path)
+      @project_root = path_text(path)
     end
 
     def resolved_project_name

@@ -274,8 +274,26 @@ RSpec.describe TestReportKit::ParallelMerger do
     it "records the worst exit and the nodes behind it in the merged resource usage" do
       expect { merger.merge! }.to output.to_stdout.and output.to_stderr
 
+      expect(merged_json("resource_usage.json")).to include(
+        "rspec_exit_code" => 137, "rspec_signal" => "KILL", "rspec_failed_nodes" => ["node-1"], "rspec_killed_nodes" => ["node-1"]
+      )
+    end
+
+    it "tells a killed node from one that only had failing examples" do
+      write_node_json(node0_dir, "resource_usage.json", "rspec_exit_code" => 1, "rspec_signal" => nil)
+      expect { merger.merge! }.to output.to_stdout.and output.to_stderr
+
       expect(merged_json("resource_usage.json"))
-        .to include("rspec_exit_code" => 137, "rspec_signal" => "KILL", "rspec_failed_nodes" => ["node-1"])
+        .to include("rspec_failed_nodes" => %w[node-0 node-1], "rspec_killed_nodes" => ["node-1"])
+    end
+
+    it "names the node whose results are missing in the merged results", :aggregate_failures do
+      expect { merger.merge! }.to output.to_stdout.and output.to_stderr
+      expect(merged_json("rspec_results.json")["_nodes_without_results"]).to eq(["node-1"])
+
+      FileUtils.rm_f(File.join(node1_dir, "rspec_results.json"))
+      expect { merger.merge! }.to output.to_stdout
+      expect(merged_json("rspec_results.json")["_nodes_without_results"]).to eq(["node-1"])
     end
   end
 
@@ -294,6 +312,7 @@ RSpec.describe TestReportKit::ParallelMerger do
       merged = merged_json("rspec_results.json")
       expect(merged["summary"]).to include("example_count" => 2, "errors_outside_of_examples_count" => 1)
       expect(merged["messages"]).to eq(["[node-1] An error occurred while loading ./spec/a_spec.rb."])
+      expect(merged).not_to have_key("_nodes_without_results")
       expect(merged_json("parallel_info.json")["node_count"]).to eq(2)
     end
 

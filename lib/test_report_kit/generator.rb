@@ -406,8 +406,12 @@ module TestReportKit
       value.is_a?(Numeric) ? "#{value.round(1)}s" : utf8(value)
     end
 
+    # Templates print the result as is, and the counts come from JSON artifacts:
+    # anything that is not a number is escaped instead of grouped.
     def format_number(n)
-      return "—" unless n
+      return "—" if n.nil?
+      return h(n) unless n.is_a?(Numeric)
+
       n.to_s.reverse.gsub(/(\d{3})(?=\d)/, '\\1,').reverse
     end
 
@@ -519,9 +523,29 @@ module TestReportKit
       script_safe_json({ github_url: (github_base if github_links?), sha: sha })
     end
 
+    # How the test run ended (see MetricsCalculator#test_run). Metrics built
+    # without it (an older caller) fall back to the failure count alone.
+    def test_run
+      @metrics[:test_run] || begin
+        failures = rspec_summary ? rspec_summary[:failure_count].to_i : 0
+        { status: failures.positive? ? :failed : :passed, detail: nil, messages: [] }
+      end
+    end
+
     def all_passing?
-      return true unless rspec_summary
-      (rspec_summary[:failure_count] || 0) == 0
+      test_run[:status] == :passed
+    end
+
+    TEST_RUN_BADGES = {
+      passed: ["badge-pass", "all passing"],
+      failed: ["badge-fail", "failures detected"],
+      errored: ["badge-fail", "run did not finish"],
+      unknown: ["badge-unknown", "no test results"]
+    }.freeze
+
+    # [css class, label] for the header badge.
+    def test_run_badge
+      TEST_RUN_BADGES.fetch(test_run[:status], TEST_RUN_BADGES[:unknown])
     end
 
     private

@@ -5,7 +5,7 @@
   <div>
     <div style="font-size: 14px; font-weight: 700; color: var(--text-primary);">test<%= failed_tests.size == 1 ? '' : 's' %> failed</div>
     <div style="font-size: 12px; color: var(--text-muted); font-family: var(--mono); margin-top: 4px;">
-      <%= failed_tests.size %> of <%= rspec_summary ? rspec_summary[:example_count] : '?' %> examples
+      <%= failed_tests.size %> of <%= h(rspec_summary ? rspec_summary[:example_count] : '?') %> examples
     </div>
   </div>
 </div>

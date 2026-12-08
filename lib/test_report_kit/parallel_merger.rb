@@ -82,7 +82,8 @@ module TestReportKit
       return if files.empty?
 
       all_examples = []
-      total_duration = total_examples = total_failures = total_pending = 0
+      messages = []
+      total_duration = total_examples = total_failures = total_pending = total_errors = 0
 
       files.each do |f|
         data = read_json(f)
@@ -100,6 +101,11 @@ module TestReportKit
         total_examples += s["example_count"].to_i
         total_failures += s["failure_count"].to_i
         total_pending  += s["pending_count"].to_i
+        # Errors raised while spec files load: RSpec runs no example of that
+        # node and says why in "messages". Dropping them made a broken shard
+        # look like a small, green one.
+        total_errors += s["errors_outside_of_examples_count"].to_i
+        messages.concat(Array(data["messages"]).grep(String).map { |message| "[#{node}] #{message}" })
       end
 
       merged = {
@@ -109,9 +115,11 @@ module TestReportKit
           "duration" => total_duration.round(3),
           "example_count" => total_examples,
           "failure_count" => total_failures,
-          "pending_count" => total_pending
+          "pending_count" => total_pending,
+          "errors_outside_of_examples_count" => total_errors
         }
       }
+      merged["messages"] = messages if messages.any?
       write_merged("rspec_results.json", merged)
     end
 
@@ -266,11 +274,17 @@ module TestReportKit
 
       peak_memory_values = []
       total_cpu_user = total_cpu_sys = 0.0
+      @node_exits = {}
 
       files.each do |f|
         data = read_json(f)
         next unless data
 
+        exit_code = data["rspec_exit_code"]
+        if exit_code.is_a?(Integer)
+          node = node_name(File.dirname(f).sub(/\/tmp\/test_report$/, ""))
+          @node_exits[node] = { "exit_code" => exit_code, "signal" => data["rspec_signal"].is_a?(String) ? data["rspec_signal"] : nil }
+        end
         peak_memory_values << data["peak_memory_mb"] if data["peak_memory_mb"].is_a?(Numeric)
         total_cpu_user += data["cpu_user_seconds"].to_f
         total_cpu_sys += data["cpu_system_seconds"].to_f
@@ -281,8 +295,22 @@ module TestReportKit
         "peak_memory_mb" => peak_memory_values.max,
         "cpu_user_seconds" => total_cpu_user.round(1),
         "cpu_system_seconds" => total_cpu_sys.round(1)
-      }
+      }.merge(merged_exit_status)
       write_merged("resource_usage.json", merged)
+    end
+
+    # How the merged run ended: the worst exit code of any node, the signal that
+    # killed one (if any did), and which nodes did not exit 0. Empty when no node
+    # recorded its exit (artifacts written by an older version).
+    def merged_exit_status
+      return {} if @node_exits.empty?
+
+      failed = @node_exits.reject { |_node, exit| exit["exit_code"].zero? }
+      {
+        "rspec_exit_code" => @node_exits.values.map { |exit| exit["exit_code"] }.max,
+        "rspec_signal" => failed.values.filter_map { |exit| exit["signal"] }.first,
+        "rspec_failed_nodes" => failed.keys.sort
+      }
     end
 
     # ── Parallel Info ──
@@ -296,6 +324,10 @@ module TestReportKit
 
       examples = hashes(data["examples"])
       nodes = examples.group_by { |e| e["_node"] || "unknown" }
+      # A node that ran no example (killed, or its spec files failed to load)
+      # is still a node: leaving it out made a merge of two shards read "1 node".
+      @dirs.each { |dir| nodes[node_name(dir)] ||= [] }
+      node_exits = @node_exits || {}
 
       node_stats = nodes.map do |node, exs|
         duration = exs.sum { |e| e["run_time"].to_f }
@@ -307,7 +339,9 @@ module TestReportKit
           "duration" => duration.round(3),
           "failures" => failures,
           "slowest_test" => slowest&.dig("full_description")&.to_s&.[](0..60),
-          "slowest_duration" => slowest&.dig("run_time")&.round(3)
+          "slowest_duration" => slowest&.dig("run_time")&.round(3),
+          "exit_code" => node_exits.dig(node, "exit_code"),
+          "signal" => node_exits.dig(node, "signal")
         }
       end.sort_by { |n| n["node"] }
 
@@ -331,6 +365,8 @@ module TestReportKit
       return [] unless avg && avg > 0
 
       node_stats.filter_map do |n|
+        next if n["examples"].zero? # it did not run: nothing to rebalance
+
         pct_diff = ((n["duration"] - avg) / avg * 100).round(0)
         next if pct_diff.abs < 20
 

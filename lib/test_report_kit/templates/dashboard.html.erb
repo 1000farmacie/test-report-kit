@@ -68,6 +68,10 @@
   .badge-pass::before { background: var(--green); }
   .badge-fail { background: var(--red-dim); color: var(--red); border: 1px solid rgba(239, 68, 68, 0.2); }
   .badge-fail::before { background: var(--red); }
+  .badge-unknown { background: var(--bg-elevated); color: var(--text-muted); border: 1px solid var(--border); }
+  .badge-unknown::before { background: var(--text-muted); }
+  .run-alert { margin: 0 0 20px; padding: 14px 18px; border-radius: 8px; background: var(--red-dim); border: 1px solid rgba(239, 68, 68, 0.3); color: var(--red); font-family: var(--mono); font-size: 12px; overflow-wrap: anywhere; }
+  .run-alert pre { margin: 10px 0 0; padding: 10px 12px; border-radius: 6px; background: var(--bg-elevated); color: var(--text-secondary); font-size: 11px; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 260px; overflow: auto; }
 
   .header-meta { display: flex; align-items: center; gap: 20px; font-size: 12px; color: var(--text-muted); font-family: var(--mono); }
   .header-meta code { color: var(--text-secondary); background: var(--bg-elevated); padding: 2px 8px; border-radius: 4px; font-size: 11px; }
@@ -196,11 +200,7 @@
   <div class="header">
     <div class="header-left">
       <div class="logo"><span>&rarr;</span> <%= h(project_name) %><span>/</span>test report</div>
-      <% if all_passing? -%>
-      <span class="badge badge-pass">all passing</span>
-      <% else -%>
-      <span class="badge badge-fail">failures detected</span>
-      <% end -%>
+      <span class="badge <%= h(test_run_badge[0]) %>"><%= h(test_run_badge[1]) %></span>
     </div>
     <div class="header-meta">
       <span><%= timestamp %></span>
@@ -214,6 +214,16 @@
       <% end -%>
     </div>
   </div>
+
+  <% if test_run[:status] == :errored -%>
+  <!-- TEST RUN DID NOT FINISH -->
+  <div class="run-alert" id="run-alert">
+    <strong>The test run did not finish.</strong> <%= h(test_run[:detail]) %>. Results below are incomplete.
+    <% (test_run[:messages] || []).each do |message| -%>
+    <pre><%= h(message) %></pre>
+    <% end -%>
+  </div>
+  <% end -%>
 
   <!-- SUMMARY CARDS -->
   <%= render_partial("summary_cards") %>
@@ -239,7 +249,7 @@
     <div class="tab" data-tab="factories">Factory Health</div>
     <div class="tab" data-tab="insights">Insights</div>
     <% if parallel_info -%>
-    <div class="tab" data-tab="parallel">Parallel <span style="font-family: var(--mono); font-size: 11px; background: var(--accent-glow); color: var(--accent); padding: 1px 6px; border-radius: 4px; margin-left: 4px;"><%= parallel_info["node_count"] %></span></div>
+    <div class="tab" data-tab="parallel">Parallel <span style="font-family: var(--mono); font-size: 11px; background: var(--accent-glow); color: var(--accent); padding: 1px 6px; border-radius: 4px; margin-left: 4px;"><%= h(parallel_info["node_count"]) %></span></div>
     <% end -%>
   </div>
 

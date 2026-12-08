@@ -69,6 +69,12 @@ module TestReportKit
         total_examples: rspec&.dig(:example_count),
         failed_examples: rspec&.dig(:failure_count),
         pending_examples: rspec&.dig(:pending_count),
+        # "passed" / "failed" / "errored" (RSpec did not finish: an error outside
+        # of examples, a killed process, a non-zero exit without failures) /
+        # "unknown" (no test results). failed_examples == 0 alone is not a pass.
+        test_run_status: @metrics.dig(:test_run, :status)&.to_s,
+        errors_outside_of_examples: rspec&.dig(:errors_outside_count),
+        rspec_exit_code: @metrics.dig(:test_run, :exit_code),
 
         slowest_test_name: slowest.first&.dig(:description),
         slowest_test_duration: slowest.first&.dig(:duration),

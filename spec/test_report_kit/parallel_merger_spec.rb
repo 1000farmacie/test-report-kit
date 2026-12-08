@@ -251,6 +251,59 @@ RSpec.describe TestReportKit::ParallelMerger do
     end
   end
 
+  describe "a node that did not finish" do
+    # RSpec opens its output file first: a killed node leaves it empty.
+    before do
+      File.write(File.join(node1_dir, "rspec_results.json"), "")
+      write_node_json(node0_dir, "resource_usage.json", "peak_memory_mb" => 100, "rspec_exit_code" => 0, "rspec_signal" => nil)
+      write_node_json(node1_dir, "resource_usage.json", "peak_memory_mb" => 900, "rspec_exit_code" => 137, "rspec_signal" => "KILL")
+    end
+
+    it "keeps the node in the parallel info, with how it ended", :aggregate_failures do
+      expect { merger.merge! }.to output.to_stdout.and output.to_stderr
+
+      info = merged_json("parallel_info.json")
+      expect(info["node_count"]).to eq(2)
+      expect(info["nodes"].map { |node| node.slice("node", "examples", "exit_code", "signal") }).to eq(
+        [{ "node" => "node-0", "examples" => 2, "exit_code" => 0, "signal" => nil },
+         { "node" => "node-1", "examples" => 0, "exit_code" => 137, "signal" => "KILL" }]
+      )
+      expect(info["balance"].map { |entry| entry["node"] }).not_to include("node-1")
+    end
+
+    it "records the worst exit and the nodes behind it in the merged resource usage" do
+      expect { merger.merge! }.to output.to_stdout.and output.to_stderr
+
+      expect(merged_json("resource_usage.json"))
+        .to include("rspec_exit_code" => 137, "rspec_signal" => "KILL", "rspec_failed_nodes" => ["node-1"])
+    end
+  end
+
+  describe "errors outside of examples" do
+    before do
+      write_node_json(node1_dir, "rspec_results.json",
+                      "examples" => [],
+                      "summary" => { "duration" => 0.1, "example_count" => 0, "failure_count" => 0, "pending_count" => 0,
+                                     "errors_outside_of_examples_count" => 1 },
+                      "messages" => ["An error occurred while loading ./spec/a_spec.rb."])
+    end
+
+    it "adds them up and keeps what RSpec said, by node", :aggregate_failures do
+      merge_quietly
+
+      merged = merged_json("rspec_results.json")
+      expect(merged["summary"]).to include("example_count" => 2, "errors_outside_of_examples_count" => 1)
+      expect(merged["messages"]).to eq(["[node-1] An error occurred while loading ./spec/a_spec.rb."])
+      expect(merged_json("parallel_info.json")["node_count"]).to eq(2)
+    end
+
+    it "writes no exit status when no node recorded one (artifacts of an older version)" do
+      merge_quietly
+
+      expect(merged_json("resource_usage.json").keys).to eq(%w[peak_memory_mb cpu_user_seconds cpu_system_seconds])
+    end
+  end
+
   describe "EventProf merging" do
     let(:shared_location) { "./spec/models/shared_spec.rb:3" }
 

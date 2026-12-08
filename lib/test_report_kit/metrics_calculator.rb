@@ -21,7 +21,7 @@ module TestReportKit
 
     def initialize(simplecov_data:, rspec_data:, factory_prof_data:,
                    event_prof_data:, rspec_dissect_data:, git_churn_data:,
-                   diff_coverage:, config: TestReportKit.configuration)
+                   diff_coverage:, config: TestReportKit.configuration, resource_usage_data: nil)
       @simplecov     = simplecov_data
       @rspec         = rspec_data
       @factory_prof  = factory_prof_data
@@ -30,6 +30,7 @@ module TestReportKit
       @git_churn     = git_churn_data
       @diff_coverage = diff_coverage
       @config        = config
+      @resource_usage = resource_usage_data.is_a?(Hash) ? resource_usage_data : {}
     end
 
     def call
@@ -37,6 +38,7 @@ module TestReportKit
         overall_coverage: overall_coverage,
         file_coverage: file_coverage_list,
         rspec_summary: rspec_summary,
+        test_run: test_run,
         slowest_tests: slowest_tests,
         failed_tests: failed_tests,
         test_time_distribution: test_time_distribution,
@@ -233,8 +235,78 @@ module TestReportKit
         duration_formatted: format_duration(summary["duration"]),
         example_count: summary["example_count"],
         failure_count: summary["failure_count"],
-        pending_count: summary["pending_count"]
+        pending_count: summary["pending_count"],
+        errors_outside_count: summary["errors_outside_of_examples_count"].to_i
       }
+    end
+
+    # ── Did the run finish? ──
+    #
+    # "0 failures" is not "all passing": RSpec counts an error raised while a spec
+    # file loads outside of the examples (and runs none of them), and a run that
+    # was killed leaves no results at all. Both used to show a green badge.
+    #
+    #   :passed   every example ran and none failed
+    #   :failed   at least one example failed
+    #   :errored  RSpec did not finish cleanly, whatever the failure count says
+    #   :unknown  there are no test results and nothing says why
+    #
+    # `detail` is one line for a reader; `messages` is what RSpec printed for the
+    # errors outside of examples. Both are untrusted text.
+    MAX_RUN_MESSAGES = 5
+    MAX_RUN_MESSAGE_BYTES = 4_000
+    ANSI_ESCAPE_RE = /\e\[[0-9;]*[A-Za-z]/
+    private_constant :MAX_RUN_MESSAGES, :MAX_RUN_MESSAGE_BYTES, :ANSI_ESCAPE_RE
+
+    def test_run
+      summary = @rspec.is_a?(Hash) && @rspec["summary"].is_a?(Hash) ? @rspec["summary"] : nil
+      errors = summary ? summary["errors_outside_of_examples_count"].to_i : 0
+      failures = summary ? summary["failure_count"].to_i : 0
+      exit_code = @resource_usage["rspec_exit_code"]
+      exit_code = nil unless exit_code.is_a?(Integer)
+      signal = @resource_usage["rspec_signal"]
+      signal = signal.is_a?(String) && !signal.empty? ? utf8(signal) : nil
+      nodes = Array(@resource_usage["rspec_failed_nodes"]).grep(String).map { |name| utf8(name) }
+
+      status, detail = test_run_verdict(summary, errors, failures, exit_code, signal)
+      detail = "#{detail} — #{nodes.size == 1 ? 'node' : 'nodes'}: #{nodes.join(', ')}" if status == :errored && nodes.any?
+
+      {
+        status: status,
+        detail: detail,
+        errors_outside_count: errors,
+        exit_code: exit_code,
+        signal: signal,
+        messages: status == :errored ? run_messages : []
+      }
+    end
+
+    def test_run_verdict(summary, errors, failures, exit_code, signal)
+      failed_exit = exit_code && !exit_code.zero?
+
+      if signal
+        [:errored, "RSpec was killed by SIG#{signal} before it finished (exit code #{exit_code || '?'})"]
+      elsif errors.positive?
+        [:errored, "#{errors} #{errors == 1 ? 'error' : 'errors'} occurred outside of examples"]
+      elsif summary.nil?
+        failed_exit ? [:errored, "RSpec exited with code #{exit_code} and left no test results"] : [:unknown, nil]
+      elsif failures.positive?
+        [:failed, nil]
+      elsif failed_exit
+        [:errored, "RSpec exited with code #{exit_code} although no example failed"]
+      else
+        [:passed, nil]
+      end
+    end
+
+    def run_messages
+      messages = @rspec.is_a?(Hash) ? Array(@rspec["messages"]).grep(String) : []
+      messages.first(MAX_RUN_MESSAGES).filter_map do |message|
+        text = utf8(message).gsub(ANSI_ESCAPE_RE, "").strip
+        next if text.empty?
+
+        text.bytesize > MAX_RUN_MESSAGE_BYTES ? "#{text.byteslice(0, MAX_RUN_MESSAGE_BYTES).scrub('')}…" : text
+      end
     end
 
     # ── Slowest tests ──

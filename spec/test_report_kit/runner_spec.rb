@@ -881,11 +881,14 @@ RSpec.describe TestReportKit::Runner do
       end
 
       it "reports the RSpec process's peak memory, not the runner's own", :aggregate_failures do
+        threads_before = Thread.list
         exit_code, = capture_io { runner.send(:run_rspec, profiling: false, coverage: false) }
 
         expect(exit_code).to eq(0)
-        expect(resource_usage.keys).to eq(%w[peak_memory_mb cpu_user_seconds cpu_system_seconds])
+        expect(resource_usage).to include("rspec_exit_code" => 0, "rspec_signal" => nil)
         expect(resource_usage["peak_memory_mb"]).to be_an(Integer).and be >= allocated_mb
+        # The sampler's thread is stopped with the run, not left polling a dead pid.
+        expect((Thread.list - threads_before).select(&:alive?)).to be_empty
       end
     end
 
@@ -910,6 +913,43 @@ RSpec.describe TestReportKit::Runner do
         expect(html_generator).to have_received(:generate)
         expect(File).to exist(File.join(config.output_dir, "summary.json"))
         expect(File).to exist(File.join(config.output_dir, "report.md"))
+      end
+
+      # RSpec wrote no results, so "0 failures" is all the report would have to go on.
+      it "says in the report that the run did not finish", :aggregate_failures do
+        capture_io { runner.run! }
+
+        expect(resource_usage).to include("rspec_exit_code" => 137, "rspec_signal" => "KILL")
+        expect(read_json(File.join(config.output_dir, "summary.json")))
+          .to include("test_run_status" => "errored", "rspec_exit_code" => 137)
+        expect(File.read(File.join(config.output_dir, "report.md"), encoding: "UTF-8"))
+          .to include("**Test run did not finish** — `RSpec was killed by SIGKILL before it finished (exit code 137)`")
+          .and include("| Tests | no results |")
+      end
+    end
+
+    context "when a spec file fails to load" do
+      let(:runner) { described_class.new(config, mode: :profile) }
+      let!(:html_generator) { stub_html_generator }
+      let(:report) { File.read(File.join(config.output_dir, "report.md"), encoding: "UTF-8") }
+
+      before do
+        write_project_file("spec/rails_helper.rb", "")
+        write_project_file("spec/broken_spec.rb", "RSpec.describe(MissingConstantOfBrokenSpec) { it('never runs') {} }\n")
+        write_project_file("spec/fine_spec.rb", "RSpec.describe('fine') { it('would pass') {} }\n")
+      end
+
+      # RSpec runs no example at all and reports "0 failures, 1 error occurred
+      # outside of examples". The report used to show a green "all passing".
+      it "reports the run as errored, with what RSpec said", :aggregate_failures do
+        exit_code, = capture_io { runner.run! }
+
+        expect(exit_code).to eq(1)
+        expect(read_json(File.join(config.output_dir, "summary.json")))
+          .to include("test_run_status" => "errored", "errors_outside_of_examples" => 1, "failed_examples" => 0)
+        expect(report).to include("**Test run did not finish** — `1 error occurred outside of examples`")
+        expect(report).to include("1 error outside of examples) |")
+        expect(report).to include("MissingConstantOfBrokenSpec")
       end
     end
   end
@@ -1086,8 +1126,20 @@ RSpec.describe TestReportKit::Runner do
       runner.send(:save_resource_usage, cpu_times, cpu_times, nil)
 
       usage = read_json(usage_path)
-      expect(usage.keys).to eq(%w[peak_memory_mb cpu_user_seconds cpu_system_seconds])
+      expect(usage.keys).to eq(%w[peak_memory_mb cpu_user_seconds cpu_system_seconds rspec_exit_code rspec_signal])
       expect(usage["peak_memory_mb"]).to be_nil
+    end
+
+    # The report reads these to tell "no example failed" from "RSpec never finished".
+    it "records how the RSpec process ended", :aggregate_failures do
+      killed = instance_double(Process::Status, signaled?: true, termsig: Signal.list.fetch("KILL"))
+      exited = instance_double(Process::Status, signaled?: false)
+
+      runner.send(:save_resource_usage, cpu_times, cpu_times, 100, 137, killed)
+      expect(read_json(usage_path)).to include("rspec_exit_code" => 137, "rspec_signal" => "KILL")
+
+      runner.send(:save_resource_usage, cpu_times, cpu_times, 100, 1, exited)
+      expect(read_json(usage_path)).to include("rspec_exit_code" => 1, "rspec_signal" => nil)
     end
 
     it "writes the sampled peak" do

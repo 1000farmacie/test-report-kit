@@ -5,7 +5,7 @@
     <div class="table-title">Test Duration Distribution</div>
     <div style="font-size: 11px; color: var(--text-muted); font-family: var(--mono);">
       <% if rspec_summary -%>
-      <%= format_number(rspec_summary[:example_count]) %> examples &middot; <%= rspec_summary[:duration_formatted] %> total
+      <%= format_number(rspec_summary[:example_count]) %> examples &middot; <%= h(rspec_summary[:duration_formatted]) %> total
       <% end -%>
     </div>
   </div>
@@ -174,14 +174,14 @@
         <td><span class="num"><%= h(suite["total_time"]) %></span></td>
         <td>
           <div class="time-bar">
-            <div class="time-bar-before" style="width: <%= suite["before_pct"] || 0 %>%;"></div>
-            <div class="time-bar-let" style="width: <%= suite["let_pct"] || 0 %>%;"></div>
-            <div class="time-bar-example" style="width: <%= suite["example_pct"] || 0 %>%;"></div>
+            <div class="time-bar-before" style="width: <%= h(suite["before_pct"] || 0) %>%;"></div>
+            <div class="time-bar-let" style="width: <%= h(suite["let_pct"] || 0) %>%;"></div>
+            <div class="time-bar-example" style="width: <%= h(suite["example_pct"] || 0) %>%;"></div>
           </div>
         </td>
-        <td><span class="num" style="color: var(--red);"><%= suite["before_time"] %> (<%= suite["before_pct"] ? "#{suite["before_pct"].round(0)}%" : "—" %>)</span></td>
-        <td><span class="num" style="color: var(--yellow);"><%= suite["let_time"] %> (<%= suite["let_pct"] ? "#{suite["let_pct"].round(0)}%" : "—" %>)</span></td>
-        <td><span class="num" style="color: var(--green);"><%= suite["example_time"] %> (<%= suite["example_pct"] ? "#{suite["example_pct"].round(0)}%" : "—" %>)</span></td>
+        <td><span class="num" style="color: var(--red);"><%= h(suite["before_time"]) %> (<%= suite["before_pct"] ? "#{suite["before_pct"].round(0)}%" : "—" %>)</span></td>
+        <td><span class="num" style="color: var(--yellow);"><%= h(suite["let_time"]) %> (<%= suite["let_pct"] ? "#{suite["let_pct"].round(0)}%" : "—" %>)</span></td>
+        <td><span class="num" style="color: var(--green);"><%= h(suite["example_time"]) %> (<%= suite["example_pct"] ? "#{suite["example_pct"].round(0)}%" : "—" %>)</span></td>
       </tr>
       <% end -%>
     </tbody>
@@ -213,10 +213,10 @@
       <% ep_parts = suite["location"].to_s.sub('./', '').split(':') -%>
       <tr data-in-pr="<%= in_pr_spec?(ep_parts[0]) %>">
         <td><span class="file-path"><%= file_link(ep_parts[0], line: ep_parts[1]&.to_i) %></span></td>
-        <td><span class="num" style="font-weight: 700;"><%= suite["time"] %></span></td>
-        <td><span class="num"><%= suite["event_count"] %></span></td>
-        <td><span class="num"><%= suite["example_count"] %></span></td>
-        <td><span class="num" style="color: <%= suite["percentage"].to_f > 50 ? 'var(--red)' : suite["percentage"].to_f > 25 ? 'var(--yellow)' : 'var(--text-secondary)' %>;"><%= suite["percentage"] %>%</span></td>
+        <td><span class="num" style="font-weight: 700;"><%= h(suite["time"]) %></span></td>
+        <td><span class="num"><%= h(suite["event_count"]) %></span></td>
+        <td><span class="num"><%= h(suite["example_count"]) %></span></td>
+        <td><span class="num" style="color: <%= suite["percentage"].to_f > 50 ? 'var(--red)' : suite["percentage"].to_f > 25 ? 'var(--yellow)' : 'var(--text-secondary)' %>;"><%= h(suite["percentage"]) %>%</span></td>
       </tr>
       <% end -%>
     </tbody>

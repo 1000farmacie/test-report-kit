@@ -42,8 +42,8 @@
     <div class="card-glow" style="background: var(--accent);"></div>
     <div class="card-label">Suite Duration</div>
     <% if rspec_summary -%>
-    <div class="card-value" style="color: var(--text-primary);"><%= rspec_summary[:duration_formatted] %></div>
-    <div class="card-sub"><%= format_number(rspec_summary[:example_count]) %> examples &middot; <%= rspec_summary[:pending_count] %> pending</div>
+    <div class="card-value" style="color: var(--text-primary);"><%= h(rspec_summary[:duration_formatted]) %></div>
+    <div class="card-sub"><%= format_number(rspec_summary[:example_count]) %> examples &middot; <%= h(rspec_summary[:pending_count]) %> pending</div>
     <% else -%>
     <div class="card-value" style="color: var(--text-muted);">N/A</div>
     <div class="card-sub">no rspec data</div>
@@ -69,7 +69,7 @@
     <div class="card-label">Factory Creates</div>
     <% if factory_health -%>
     <div class="card-value" style="color: var(--orange);"><%= format_number(factory_health[:total_count]) %></div>
-    <div class="card-sub"><%= factory_health[:total_uniq_factories] %> unique factories</div>
+    <div class="card-sub"><%= h(factory_health[:total_uniq_factories]) %> unique factories</div>
     <% else -%>
     <div class="card-value" style="color: var(--text-muted);">N/A</div>
     <div class="card-sub">no factory data</div>
@@ -85,7 +85,7 @@
   <span title="Peak resident set size of the RSpec process. For merged parallel runs: the highest of all nodes.">rspec peak RSS <span style="color: var(--text-secondary); font-weight: 600;"><%= h(format_memory_mb(ru["peak_memory_mb"])) %></span></span>
   <% end -%>
   <% if ru && ru["cpu_user_seconds"] -%>
-  <span>cpu <span style="color: var(--text-secondary); font-weight: 600;"><%= ru["cpu_user_seconds"] %>s</span> user / <span style="color: var(--text-secondary); font-weight: 600;"><%= ru["cpu_system_seconds"] %>s</span> sys</span>
+  <span>cpu <span style="color: var(--text-secondary); font-weight: 600;"><%= h(ru["cpu_user_seconds"]) %>s</span> user / <span style="color: var(--text-secondary); font-weight: 600;"><%= h(ru["cpu_system_seconds"]) %>s</span> sys</span>
   <% end -%>
   <% if ep && ep["total_events"] -%>
   <span><%= h(ep["event"]) %> events <span style="color: var(--text-secondary); font-weight: 600;"><%= format_number(ep["total_events"]) %></span></span>

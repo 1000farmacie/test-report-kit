@@ -65,7 +65,10 @@ module TestReportKit
         sections << pr_section
         sections << diff_coverage_section
         sections << action_items_section
-        body = sections.compact.join("\n\n---\n\n")
+        # Line endings are LF throughout: a CR in a failure message (an HTTP
+        # response, a mail body) would not survive the HTML parser anyway, and
+        # the copy embedded in the dashboard has to be this file exactly.
+        body = utf8(sections.compact.join("\n\n---\n\n")).gsub(/\r\n?/, "\n")
         truncate(body)
       end
     end
@@ -154,7 +157,7 @@ module TestReportKit
       # tagged ASCII-8BIT when no locale is set.
       "# Test Report: #{utf8(@config.resolved_project_name)}\n\n" \
       "Generated: #{Time.now.iso8601}  \n" \
-      "Branch: `#{branch}` | SHA: `#{sha}`"
+      "Branch: #{code_span(one_line(branch))} | SHA: #{code_span(one_line(sha))}"
     end
 
     def overall_section
@@ -172,12 +175,37 @@ module TestReportKit
         lines << "| Branch Coverage | #{cov[:branch_coverage_pct]}% |" if cov[:branch_coverage_pct]
       end
       if rspec
-        lines << "| Tests | #{rspec[:example_count]} examples (#{rspec[:failure_count]} failures, #{rspec[:pending_count]} pending) |"
+        errors = rspec[:errors_outside_count].to_i
+        outside = errors.positive? ? ", #{errors} #{errors == 1 ? 'error' : 'errors'} outside of examples" : ""
+        lines << "| Tests | #{rspec[:example_count]} examples (#{rspec[:failure_count]} failures, #{rspec[:pending_count]} pending#{outside}) |"
         lines << "| Duration | #{rspec[:duration_formatted]} |"
+      elsif test_run_errored?
+        lines << "| Tests | no results |"
       end
       lines << "| Factory Creates | #{factory[:total_count]} |" if factory
-      notice = diff_unavailable_notice
-      lines.push("", notice) if notice
+      [test_run_notice, diff_unavailable_notice].compact.each { |notice| lines.push("", notice) }
+      lines.join("\n")
+    end
+
+    def test_run_errored?
+      @metrics.dig(:test_run, :status) == :errored
+    end
+
+    # Says, in the part of the report that survives truncation, that the numbers
+    # come from a run that did not finish -- a spec file that failed to load, or
+    # an RSpec process that was killed. "0 failures" alone reads as a pass. What
+    # RSpec printed about it follows in a fenced block; like the reason above it
+    # is untrusted text, and nothing inside a code span or a fence is markup.
+    def test_run_notice
+      return nil unless test_run_errored?
+
+      run = @metrics[:test_run]
+      lines = ["**Test run did not finish** — #{code_span(shorten(one_line(run[:detail]), DIFF_REASON_BYTES))}"]
+      Array(run[:messages]).each do |message|
+        text = utf8(message).gsub(/[[:cntrl:]&&[^\n\t]]/, "")
+        fence = fence_for(text)
+        lines.push("", fence, text, fence)
+      end
       lines.join("\n")
     end
 
@@ -206,6 +234,8 @@ module TestReportKit
     end
 
     # `text` as an inline code span, its own backticks turned into apostrophes.
+    # Used for everything a repository or a pull request author names: the
+    # branch (GITHUB_HEAD_REF on a pull request), the SHA, file paths.
     # CommonMark would let a longer delimiter carry them, but GitHub's parser
     # stops matching backtick runs past 80 in a row, so a long enough run inside
     # would end the span early and put the rest of the text back in play.
@@ -235,7 +265,7 @@ module TestReportKit
         marker = pr_related ? "🔴 " : ""
         related_tag = pr_related ? " — in PR-related file" : ""
 
-        lines << "### #{marker}#{md_link("`#{utf8(t[:file])}`", blob_url(path, line: line))}#{related_tag}"
+        lines << "### #{marker}#{md_link(code_span(one_line(t[:file])), blob_url(path, line: line))}#{related_tag}"
         lines << "**#{utf8(t[:description])}**"
         exc = t[:exception]
         if exc
@@ -275,7 +305,7 @@ module TestReportKit
         pr[:files].each do |f|
           pct = f[:not_loaded] ? "not loaded" : (f[:coverage_pct] ? "#{f[:coverage_pct]}%" : "N/A")
           path = utf8(f[:path])
-          file_cell = md_link("`#{path}`", diff_url(path))
+          file_cell = md_link(code_span(one_line(path)).gsub("|", "\\|"), diff_url(path))
           lines << "| #{file_cell} | #{pct} | #{f[:uncovered]} |"
         end
       end
@@ -320,7 +350,7 @@ module TestReportKit
       lines = ["## Uncovered Changes\n"]
       relevant.each do |f|
         status = f.not_loaded ? "NOT LOADED BY TESTS" : "#{f.diff_coverage_pct}%"
-        lines << "### `#{utf8(f.path)}` — #{status}\n"
+        lines << "### #{code_span(one_line(f.path))} — #{status}\n"
 
         if f.not_loaded
           lines << "> This file was never loaded during the test suite. All #{f.uncovered_lines.size} changed lines are uncovered.\n"
@@ -345,7 +375,7 @@ module TestReportKit
       if @diff_coverage&.passed == false
         items << "- [ ] **Diff coverage below threshold** (#{@diff_coverage.diff_coverage_pct}% < #{@diff_coverage.threshold}%)"
         @diff_coverage.files.select { |f| f.uncovered_lines.any? }.each do |f|
-          items << "  - `#{utf8(f.path)}`: #{f.uncovered_lines.size} uncovered lines"
+          items << "  - #{code_span(one_line(f.path))}: #{f.uncovered_lines.size} uncovered lines"
         end
       end
 

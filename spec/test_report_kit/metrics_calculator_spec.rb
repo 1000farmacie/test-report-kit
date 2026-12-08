@@ -203,6 +203,74 @@ RSpec.describe TestReportKit::MetricsCalculator do
     end
   end
 
+  describe "test_run" do
+    def test_run(rspec: { "summary" => { "example_count" => 3, "failure_count" => 0 } }, usage: nil)
+      described_class.new(
+        simplecov_data: nil, rspec_data: rspec, factory_prof_data: nil, event_prof_data: nil,
+        rspec_dissect_data: nil, git_churn_data: nil, diff_coverage: nil, config: config,
+        resource_usage_data: usage
+      ).call[:test_run]
+    end
+
+    it "is passed when every example ran and none failed", :aggregate_failures do
+      expect(test_run).to include(status: :passed, detail: nil, messages: [])
+      expect(test_run(usage: { "rspec_exit_code" => 0 })).to include(status: :passed, exit_code: 0)
+    end
+
+    it "is failed when an example failed" do
+      rspec = { "summary" => { "example_count" => 3, "failure_count" => 2 } }
+
+      expect(test_run(rspec: rspec, usage: { "rspec_exit_code" => 1 })).to include(status: :failed, detail: nil)
+    end
+
+    # RSpec runs no example when a spec file raises while loading, and counts it
+    # here instead of under failures.
+    it "is errored when RSpec reports errors outside of examples", :aggregate_failures do
+      rspec = {
+        "summary" => { "example_count" => 0, "failure_count" => 0, "errors_outside_of_examples_count" => 2 },
+        "messages" => ["\e[31mAn error occurred while loading ./spec/a_spec.rb.\e[0m\nNameError: caf\xC3\xA9".b, "", 7]
+      }
+
+      run = test_run(rspec: rspec, usage: { "rspec_exit_code" => 1 })
+
+      expect(run).to include(status: :errored, detail: "2 errors occurred outside of examples", errors_outside_count: 2)
+      expect(run[:messages]).to eq(["An error occurred while loading ./spec/a_spec.rb.\nNameError: café"])
+    end
+
+    it "is errored when RSpec was killed, whatever results it left", :aggregate_failures do
+      usage = { "rspec_exit_code" => 137, "rspec_signal" => "KILL" }
+
+      expect(test_run(rspec: nil, usage: usage))
+        .to include(status: :errored, detail: "RSpec was killed by SIGKILL before it finished (exit code 137)", signal: "KILL")
+      expect(test_run(usage: usage.merge("rspec_failed_nodes" => %w[node-1 node-4]))[:detail])
+        .to eq("RSpec was killed by SIGKILL before it finished (exit code 137) — nodes: node-1, node-4")
+    end
+
+    it "is errored when RSpec exited non-zero without results or without a failure", :aggregate_failures do
+      expect(test_run(rspec: nil, usage: { "rspec_exit_code" => 1 }))
+        .to include(status: :errored, detail: "RSpec exited with code 1 and left no test results")
+      expect(test_run(usage: { "rspec_exit_code" => 2 }))
+        .to include(status: :errored, detail: "RSpec exited with code 2 although no example failed")
+    end
+
+    it "is unknown when there are no results and nothing says why", :aggregate_failures do
+      expect(test_run(rspec: nil)).to include(status: :unknown, detail: nil)
+      expect(test_run(rspec: nil, usage: { "rspec_exit_code" => 0 })).to include(status: :unknown)
+      expect(test_run(rspec: nil, usage: "not a hash")).to include(status: :unknown)
+    end
+
+    it "keeps a few short messages, not everything RSpec printed", :aggregate_failures do
+      rspec = { "summary" => { "errors_outside_of_examples_count" => 9 },
+                "messages" => Array.new(9) { |n| "error #{n} #{'è' * 5_000}" } }
+
+      messages = test_run(rspec: rspec)[:messages]
+
+      expect(messages.size).to eq(5)
+      expect(messages).to all(be_valid_encoding.and(end_with("…")))
+      expect(messages.map(&:bytesize)).to all(be <= 4_003)
+    end
+  end
+
   describe "slowest_tests" do
     it "returns tests sorted by duration descending" do
       tests = result[:slowest_tests]

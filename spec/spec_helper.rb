@@ -18,6 +18,18 @@ RSpec.configure do |config|
   config.before(:each) do
     TestReportKit.reset_configuration!
   end
+
+  # The gem reads these from the environment. A CI job that runs this suite may
+  # well have them set (the README tells users to), and no example should pass
+  # or fail because of it; examples that need one set it themselves.
+  config.around(:each) do |example|
+    saved = ENV.to_h.select { |name, _value| name.start_with?("TEST_REPORT_") }
+    saved.each_key { |name| ENV.delete(name) }
+    example.run
+  ensure
+    ENV.keys.select { |name| name.start_with?("TEST_REPORT_") }.each { |name| ENV.delete(name) }
+    saved.each { |name, value| ENV[name] = value }
+  end
 end
 
 FIXTURES_PATH = File.expand_path("fixtures", __dir__)

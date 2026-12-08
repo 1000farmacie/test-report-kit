@@ -210,6 +210,9 @@ module TestReportKit
       FileUtils.mkdir_p(@config.output_dir)
 
       output_log = File.join(@config.output_dir, "test_output.log")
+      # A run that dies before RSpec opens its output must not be reported with
+      # the previous run's results.
+      FileUtils.rm_f(File.join(@config.output_dir, "rspec_results.json"))
       env, cmd_parts = rspec_invocation(profiling: profiling, coverage: coverage)
 
       puts "TestReportKit: Running RSpec..."
@@ -218,7 +221,7 @@ module TestReportKit
       end_cpu = Process.times
 
       rspec_exit = rspec_exit_code(status)
-      save_resource_usage(start_cpu, end_cpu, peak_memory_mb)
+      save_resource_usage(start_cpu, end_cpu, peak_memory_mb, rspec_exit, status)
 
       if profiling
         split_profiler_output(output_log)
@@ -417,7 +420,8 @@ module TestReportKit
         rspec_dissect_data: loader.rspec_dissect_data,
         git_churn_data: loader.git_churn_data,
         diff_coverage: diff_coverage,
-        config: @config
+        config: @config,
+        resource_usage_data: loader.resource_usage_data
       ).call
 
       md_exporter = MarkdownExporter.new(
@@ -463,11 +467,16 @@ module TestReportKit
     # `peak_memory_mb` is the RSpec child's peak RSS as sampled by PeakMemorySampler,
     # or nil (JSON null) when no sample could be taken. It is deliberately never the
     # RSS of this process: the runner's own memory says nothing about the test run.
-    def save_resource_usage(start_cpu, end_cpu, peak_memory_mb)
+    # Besides memory and CPU this records how the RSpec process ended. The
+    # report needs it: a run killed before RSpec wrote its results leaves nothing
+    # else behind to tell "no tests failed" from "the tests never finished".
+    def save_resource_usage(start_cpu, end_cpu, peak_memory_mb, rspec_exit = nil, status = nil)
       usage = {
         peak_memory_mb: peak_memory_mb,
         cpu_user_seconds: (end_cpu.cutime - start_cpu.cutime + end_cpu.utime - start_cpu.utime).round(1),
-        cpu_system_seconds: (end_cpu.cstime - start_cpu.cstime + end_cpu.stime - start_cpu.stime).round(1)
+        cpu_system_seconds: (end_cpu.cstime - start_cpu.cstime + end_cpu.stime - start_cpu.stime).round(1),
+        rspec_exit_code: rspec_exit,
+        rspec_signal: status&.signaled? ? Signal.signame(status.termsig) : nil
       }
 
       write_json(File.join(@config.output_dir, "resource_usage.json"), usage)

@@ -116,6 +116,7 @@ TestReportKit.configure do |config|
   config.event_prof_event         = "factory.create"   # EventProf event to track
   config.profilers                = %i[factory_prof rspec_dissect event_prof]  # Which profilers
   config.branch_coverage          = true               # Branch coverage in the generated SimpleCov init
+  config.verify_example_count     = true               # RSpec child notes how many examples it sets out to run
   config.fail_on_coverage         = false              # Exit 1 if below coverage_threshold
   config.fail_on_diff_coverage    = false              # Exit 1 if below diff_coverage_threshold
 end

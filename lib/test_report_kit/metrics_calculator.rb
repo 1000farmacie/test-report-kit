@@ -308,9 +308,14 @@ module TestReportKit
       elsif facts[:errors].positive?
         # An after(:context) or after(:suite) hook runs once its examples are
         # done: the error fails the run and takes no result away.
-        after_examples = facts[:after_hook_errors] >= facts[:errors] && facts[:unfinished].zero? && facts[:silent_nodes].empty?
-        where = after_examples ? "in an after hook, once the examples had run" : "outside of examples"
-        [:errored, "#{count_of(facts[:errors], 'error')} occurred #{where}", after_examples]
+        after_hooks_only = facts[:after_hook_errors] >= facts[:errors] && facts[:unfinished].zero? && facts[:silent_nodes].empty?
+        if after_hooks_only && facts[:short_runs].any?
+          # The hook error is real, and it is not the news: examples are missing.
+          [:errored, short_run_detail(facts[:short_runs], exit_code), false]
+        else
+          where = after_hooks_only ? "in an after hook, once the examples had run" : "outside of examples"
+          [:errored, "#{count_of(facts[:errors], 'error')} occurred #{where}", after_hooks_only]
+        end
       elsif facts[:silent_nodes].any?
         [:errored, with_nodes("#{count_of(facts[:silent_nodes].size, 'node')} left no test results", facts[:silent_nodes]), false]
       elsif facts[:unfinished].positive?

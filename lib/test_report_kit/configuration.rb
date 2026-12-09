@@ -16,7 +16,8 @@ module TestReportKit
                   :fail_on_coverage,
                   :fail_on_diff_coverage,
                   :simplecov_track_files,
-                  :branch_coverage
+                  :branch_coverage,
+                  :verify_example_count
     attr_reader :output_dir, :project_root
 
     def initialize
@@ -47,6 +48,9 @@ module TestReportKit
       # the host's own SimpleCov configuration is authoritative (`.simplecov` or
       # `spec/spec_helper.rb` calling `SimpleCov.start`) — enable/disable it there.
       @branch_coverage          = true
+      # Has the RSpec child note how many examples it sets out to run, so a run
+      # that ends early without a failure is not reported as passed.
+      @verify_example_count     = true
     end
 
     # Both paths are stored tagged as UTF-8. Without a UTF-8 locale Ruby tags
@@ -59,8 +63,13 @@ module TestReportKit
       @output_dir = path_text(path)
     end
 
+    # A relative root ("." in a config file) is made absolute: coverage is
+    # keyed by absolute path and matched none of it. An absolute one is stored
+    # as given.
     def project_root=(path)
-      @project_root = path_text(path)
+      text = path_text(path)
+      relative = text.is_a?(String) && !text.empty? && !File.absolute_path?(text)
+      @project_root = relative ? File.expand_path(text) : text
     end
 
     def resolved_project_name

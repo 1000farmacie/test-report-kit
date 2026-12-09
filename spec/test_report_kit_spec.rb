@@ -37,6 +37,20 @@ RSpec.describe TestReportKit do
 
   # Without a UTF-8 locale Ruby tags Dir.pwd as ASCII-8BIT / US-ASCII, and a
   # non-ASCII directory then cannot be joined with UTF-8 text.
+  describe "a relative project_root" do
+    it "is made absolute when assigned, an absolute one is kept as given", :aggregate_failures do
+      config = TestReportKit::Configuration.new
+      absolute = "/srv/app"
+
+      config.project_root = "."
+      expect(config.project_root).to eq(Dir.pwd)
+      config.project_root = "sub/dir"
+      expect(config.project_root).to eq(File.join(Dir.pwd, "sub/dir"))
+      config.project_root = absolute
+      expect(config.project_root).to equal(absolute)
+    end
+  end
+
   describe "configured paths" do
     let(:config) { TestReportKit::Configuration.new }
 

@@ -269,8 +269,10 @@ module TestReportKit
       # How many examples RSpec sets out to run: see rspec_example_count.rb. The
       # command line's `--require`s come after the ones in `.rspec`, so this
       # loads once the host's helpers have.
-      env["TEST_REPORT_KIT_EXAMPLE_COUNT_FILE"] = example_count_file
-      rspec_args += ["--require", EXAMPLE_COUNT_PROBE]
+      if @config.verify_example_count
+        env["TEST_REPORT_KIT_EXAMPLE_COUNT_FILE"] = example_count_file
+        rspec_args += ["--require", EXAMPLE_COUNT_PROBE]
+      end
       rspec_args += ENV["TEST_REPORT_SPECS"].split if ENV["TEST_REPORT_SPECS"]
       # That JSON formatter is the only one RSpec gets from here, and it writes to a file.
       # RSpec adds its default `progress` formatter only when no formatter at all was

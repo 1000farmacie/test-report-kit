@@ -168,6 +168,7 @@ The shards can switch from `bundle exec rake test_report:full` to `bundle exec t
 | `event_prof_event` | `factory.create` | EventProf event |
 | `profilers` | `[:factory_prof, :rspec_dissect, :event_prof]` | Enabled profilers |
 | `branch_coverage` | `true` | Collect branch coverage in the SimpleCov setup the gem generates |
+| `verify_example_count` | `true` | Have RSpec note how many examples it sets out to run, so a run cut short without a failure is not reported as passed |
 | `fail_on_coverage` | `false` | Exit 1 if below `coverage_threshold` |
 | `fail_on_diff_coverage` | `false` | Exit 1 if below `diff_coverage_threshold` |
 
@@ -255,6 +256,8 @@ All written to `output_dir` (default `tmp/test_report/`):
 | `unknown` | There are no test results (for instance `generate` without a run) |
 
 "Every example ran" is checked, not assumed: the gem has the RSpec child note how many examples it sets out to run (a `--require` of one small file, after the `.rspec` ones) and compares that with the results. A run that ends early without a failure of its own is `errored` ("RSpec stopped after 2 of 40 examples"); one that `--fail-fast` stopped is `failed`. Results written by an older version carry no such number and are judged as before.
+
+The number is the examples RSpec's own filters leave. A suite that drops examples some other way once it is running (a custom global ordering that returns fewer items, a hook that edits `RSpec.world.filtered_examples` after the first group started) would be reported as cut short: set `config.verify_example_count = false` for it.
 
 For `errored` the report says why and quotes what RSpec printed. In a merged report a shard that ran nothing stays in the Parallel tab, marked with how it ended. `summary.json` also carries `errors_outside_of_examples` and `rspec_exit_code`.
 

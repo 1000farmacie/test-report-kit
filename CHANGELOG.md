@@ -66,6 +66,9 @@ Upgrade notes — numbers that change without any change in your code:
   with fewer results and no failure of its own is `errored`: "RSpec stopped after 2 of 40
   examples". A run that `--fail-fast` stopped is still `failed`. The run commands exit 1
   for a run their own report calls unfinished, also when RSpec exited 0.
+  `config.verify_example_count = false` switches the check off.
+- **A relative `project_root`** (`"."` in a config file) made every changed file "not
+  loaded" in diff coverage. It is made absolute when assigned.
 - **An error in an `after(:all)` / `after(:suite)` hook was worded "did not finish"**,
   with "results below are incomplete", although every example had run. It now reads
   "exited with an error".

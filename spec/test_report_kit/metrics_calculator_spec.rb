@@ -350,6 +350,21 @@ RSpec.describe TestReportKit::MetricsCalculator do
       end
     end
 
+    # One group's after(:context) hook raises, another group's before(:context)
+    # hook exits: the hook error must not make the results read as complete.
+    it "is not finished when an after hook failed and examples are missing as well", :aggregate_failures do
+      rspec = { "summary" => { "example_count" => 1, "failure_count" => 0, "errors_outside_of_examples_count" => 1 },
+                "examples" => [{ "status" => "passed" }],
+                "messages" => ["An error occurred in an `after(:context)` hook.\nRuntimeError: boom"] }
+
+      expect(test_run(rspec: rspec, usage: { "rspec_exit_code" => 0, "rspec_expected_examples" => 4 })).to include(
+        status: :errored, finished: false, detail: a_string_starting_with("RSpec stopped after 1 of 4 examples")
+      )
+      expect(test_run(rspec: rspec, usage: { "rspec_exit_code" => 1, "rspec_expected_examples" => 1 })).to include(
+        status: :errored, finished: true, detail: "1 error occurred in an after hook, once the examples had run"
+      )
+    end
+
     # An after(:context) or after(:suite) hook raises once its examples are done.
     it "is errored but finished when the only errors are in after hooks", :aggregate_failures do
       after_all = "\nAn error occurred in an `after(:context)` hook.\nFailure/Error: raise \"cleanup failed\""

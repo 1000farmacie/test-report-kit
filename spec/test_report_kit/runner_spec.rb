@@ -1066,6 +1066,34 @@ RSpec.describe TestReportKit::Runner do
         expect(summary).to include("test_run_status" => "passed", "total_examples" => 2)
       end
 
+      # RSpec has settled on its list of groups before the suite hooks run. With
+      # a random order it does not run a group that one of them defines.
+      it "does not count a group that a before(:suite) hook defines", :aggregate_failures do
+        write_project_file(".rspec", "--require rails_helper\n--order random\n")
+        write_project_file("spec/rails_helper.rb", <<~RUBY)
+          RSpec.configure do |config|
+            config.before(:suite) { RSpec.describe("late") { it("is defined late") {} } }
+          end
+        RUBY
+
+        exit_code, = capture_io { runner.run! }
+
+        expect(exit_code).to eq(0)
+        expect(resource_usage).to include("rspec_expected_examples" => 3)
+        expect(summary).to include("test_run_status" => "passed")
+      end
+
+      it "can be switched off", :aggregate_failures do
+        config.verify_example_count = false
+        write_project_file("spec/b_spec.rb", "RSpec.describe('b') { before(:all) { exit 0 }; it('never runs') {}; it('neither') {} }\n")
+
+        exit_code, = capture_io { runner.run! }
+
+        expect(exit_code).to eq(0)
+        expect(resource_usage).to include("rspec_expected_examples" => nil)
+        expect(summary).to include("test_run_status" => "passed")
+      end
+
       it "leaves a run with a failure to `--fail-fast`, which stops early on purpose", :aggregate_failures do
         write_project_file(".rspec", "--require rails_helper\n--fail-fast\n")
         write_project_file("spec/a_spec.rb", "RSpec.describe('a') { it('fails') { raise 'no' } }\n")

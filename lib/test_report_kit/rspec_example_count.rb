@@ -10,13 +10,17 @@
 # Written twice on purpose. First before any other before(:suite) hook, so a
 # hook that exits still leaves a number behind. Then again when the first
 # example group starts, because a before(:suite) hook may narrow the run
-# (test-prof's SAMPLE does): the second number is the one that counts.
+# (test-prof's SAMPLE does): the second number is the one that counts. It is
+# taken over the groups that existed at the first write: RSpec has settled on
+# its list by then, and a group a suite hook defines later may not be run.
 count_file = ENV["TEST_REPORT_KIT_EXAMPLE_COUNT_FILE"]
 
 if count_file && !count_file.empty? && defined?(RSpec) && RSpec.respond_to?(:configure)
+  groups = nil
   write_count = proc do
     begin
-      File.write(count_file, RSpec.world.example_count.to_s)
+      groups ||= RSpec.world.example_groups.dup
+      File.write(count_file, RSpec.world.example_count(groups).to_s)
     rescue StandardError
       nil
     end

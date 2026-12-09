@@ -1,0 +1,21 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+# Standalone entry point: `bundle exec test_report_kit <command>`.
+# Does not load Rails or the host application — see TestReportKit::CLI.
+
+# Every input this tool reads (JSON from SimpleCov / RSpec / test-prof, Ruby
+# sources, its own templates) is UTF-8. Without a locale (bare CI containers,
+# `LC_ALL=C`) Ruby would default to US-ASCII and reject the first non-ASCII
+# byte, so the report must not depend on the environment for this.
+previous_verbose = $VERBOSE
+$VERBOSE = nil
+Encoding.default_external = Encoding::UTF_8
+$VERBOSE = previous_verbose
+
+lib_dir = File.expand_path("../lib", __dir__)
+$LOAD_PATH.unshift(lib_dir) unless $LOAD_PATH.include?(lib_dir)
+
+require "test_report_kit/cli"
+
+exit TestReportKit::CLI.start(ARGV)

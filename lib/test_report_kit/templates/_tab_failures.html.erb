@@ -5,7 +5,7 @@
   <div>
     <div style="font-size: 14px; font-weight: 700; color: var(--text-primary);">test<%= failed_tests.size == 1 ? '' : 's' %> failed</div>
     <div style="font-size: 12px; color: var(--text-muted); font-family: var(--mono); margin-top: 4px;">
-      <%= failed_tests.size %> of <%= rspec_summary ? rspec_summary[:example_count] : '?' %> examples
+      <%= failed_tests.size %> of <%= h(rspec_summary ? rspec_summary[:example_count] : '?') %> examples
     </div>
   </div>
 </div>
@@ -67,8 +67,9 @@
                 <div class="file-viewer" style="max-height: 300px;">
                   <% source_lines.each do |sl| -%>
                   <div class="cov-line cov-line-none">
-                    <% if @config.github_url -%>
-                    <a href="<%= h(@config.github_url) %>/blob/<%= h(sha) %>/<%= h(test_file) %>#L<%= h(sl[:line]) %>" target="_blank" rel="noopener" class="cov-line-num"><%= sl[:line] %></a>
+                    <% line_url = blob_url(test_file, line: sl[:line]) -%>
+                    <% if line_url -%>
+                    <a href="<%= h(line_url) %>" target="_blank" rel="noopener" class="cov-line-num"><%= sl[:line] %></a>
                     <% else -%>
                     <div class="cov-line-num"><%= sl[:line] %></div>
                     <% end -%>
@@ -77,9 +78,10 @@
                   <% end -%>
                 </div>
               </div>
-              <% if @config.github_url -%>
+              <% test_url = blob_url(test_file, line: test_line) -%>
+              <% if test_url -%>
               <div style="flex-shrink: 0; padding-top: 24px;">
-                <a href="<%= h(@config.github_url) %>/blob/<%= h(sha) %>/<%= h(test_file) %>#L<%= h(test_line) %>" target="_blank" rel="noopener" style="font-size: 11px; color: var(--accent); text-decoration: none; display: flex; align-items: center; gap: 4px;">
+                <a href="<%= h(test_url) %>" target="_blank" rel="noopener" style="font-size: 11px; color: var(--accent); text-decoration: none; display: flex; align-items: center; gap: 4px;">
                   <%= GH_ICON_SVG %>
                   View on GitHub
                 </a>

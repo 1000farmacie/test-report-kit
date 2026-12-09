@@ -6,7 +6,7 @@
     <div class="insight-count">high churn + low coverage</div>
   </div>
   <% if insights[:high_risk]&.any? -%>
-  <div class="section-desc" style="padding: 12px 20px 0;">files changed &gt;5 times in 90 days with &lt;70% coverage. these are where bugs are most likely to ship.</div>
+  <div class="section-desc" style="padding: 12px 20px 0;">files changed &gt;5 times in <%= churn_window_days %> days with &lt;70% coverage. these are where bugs are most likely to ship.</div>
   <table>
     <thead>
       <tr>
@@ -91,8 +91,8 @@
       <tr data-in-pr="<%= in_pr_spec?(loc_p[0]) %>">
         <td><span class="file-path"><%= file_link(loc_p[0], line: loc_p[1]&.to_i) %></span></td>
         <td><span class="num"><%= h(f[:total_time]) %></span></td>
-        <td><span class="num" style="color: var(--red);"><%= f[:hook_time] %></span></td>
-        <td><span class="num" style="color: var(--green);"><%= f[:example_time] %></span></td>
+        <td><span class="num" style="color: var(--red);"><%= h(f[:hook_time]) %></span></td>
+        <td><span class="num" style="color: var(--green);"><%= h(f[:example_time]) %></span></td>
         <td><span class="risk-score" style="background: <%= f[:hook_pct] >= 70 ? 'var(--red-dim)' : 'var(--yellow-dim)' %>; color: <%= f[:hook_pct] >= 70 ? 'var(--red)' : 'var(--yellow)' %>;"><%= f[:hook_pct] %>%</span></td>
       </tr>
       <% end -%>
@@ -112,7 +112,7 @@
     <div class="insight-count">active development + low coverage</div>
   </div>
   <% if insights[:untested_hot_paths]&.any? -%>
-  <div class="section-desc" style="padding: 12px 20px 0;">files with &gt;10 commits in 90 days and &lt;40% test coverage. these are being actively worked on with insufficient testing.</div>
+  <div class="section-desc" style="padding: 12px 20px 0;">files with &gt;10 commits in <%= churn_window_days %> days and &lt;40% test coverage. these are being actively worked on with insufficient testing.</div>
   <table>
     <thead>
       <tr>

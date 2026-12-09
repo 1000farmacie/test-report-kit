@@ -1,10 +1,28 @@
 # frozen_string_literal: true
 
+require_relative "text"
+require_relative "coverage_pct"
+
 module TestReportKit
   class MetricsCalculator
+    include Text
+
+    # FactoryProf's total is a duration in one of three forms, depending on who
+    # wrote the file:
+    #   "00:45.230"  test-prof 1.3.3-1.6.x, Float#duration: "%02d:%02d.%03d" of
+    #                minutes, seconds and milliseconds. Minutes are not capped at
+    #                59 and there is no hours field ("125:03.250"); further
+    #                base-60 groups are read anyway so "1:02:03" is not zero.
+    #   45.23        test-prof 1.7, the raw number of seconds.
+    #   "45.23s"     ParallelMerger, the sum over the nodes.
+    FACTORY_TIME_CLOCK_RE   = /\A\d+(?::\d+)+(?:\.\d+)?\z/
+    FACTORY_TIME_SECONDS_RE = /\A(\d+(?:\.\d+)?(?:e[+-]?\d+)?)\s*s?\z/i
+
+    private_constant :FACTORY_TIME_CLOCK_RE, :FACTORY_TIME_SECONDS_RE
+
     def initialize(simplecov_data:, rspec_data:, factory_prof_data:,
                    event_prof_data:, rspec_dissect_data:, git_churn_data:,
-                   diff_coverage:, config: TestReportKit.configuration)
+                   diff_coverage:, config: TestReportKit.configuration, resource_usage_data: nil)
       @simplecov     = simplecov_data
       @rspec         = rspec_data
       @factory_prof  = factory_prof_data
@@ -13,6 +31,7 @@ module TestReportKit
       @git_churn     = git_churn_data
       @diff_coverage = diff_coverage
       @config        = config
+      @resource_usage = resource_usage_data.is_a?(Hash) ? resource_usage_data : {}
     end
 
     def call
@@ -20,6 +39,7 @@ module TestReportKit
         overall_coverage: overall_coverage,
         file_coverage: file_coverage_list,
         rspec_summary: rspec_summary,
+        test_run: test_run,
         slowest_tests: slowest_tests,
         failed_tests: failed_tests,
         test_time_distribution: test_time_distribution,
@@ -45,12 +65,12 @@ module TestReportKit
     def pr_metrics
       return nil unless @diff_coverage
 
-      pr_paths = @diff_coverage.files.map(&:path)
+      # Paths are whatever bytes `git diff` printed, in the locale's encoding.
+      pr_paths = @diff_coverage.files.map { |f| utf8(f.path) }
       pr_spec_paths = pr_paths.flat_map { |p| candidate_spec_paths(p) }.uniq
 
       pr_examples = (@rspec&.dig("examples") || []).select do |e|
-        spec_path = e["file_path"].to_s.sub(%r{^\./}, "")
-        pr_spec_paths.include?(spec_path)
+        pr_spec_paths.include?(normalize_spec_path(e["file_path"]))
       end
 
       total_time = pr_examples.sum { |e| (e["run_time"] || 0).to_f }
@@ -70,7 +90,7 @@ module TestReportKit
         diff_coverage_passed: @diff_coverage.passed,
         files: @diff_coverage.files.map do |f|
           {
-            path: f.path,
+            path: utf8(f.path),
             coverage_pct: f.diff_coverage_pct,
             uncovered: f.uncovered_lines.size,
             not_loaded: f.not_loaded
@@ -110,61 +130,87 @@ module TestReportKit
       total = covered = branch_total = branch_covered = 0
 
       @simplecov.each_value do |data|
-        lines = data.is_a?(Hash) ? data["lines"] : data
-        t, c = count_coverage(lines)
+        t, c = count_coverage(lines_of(data))
         total += t
         covered += c
 
-        branches = data.is_a?(Hash) ? data.fetch("branches", {}) : {}
-        branches.each_value do |branch_data|
-          branch_data.each_value do |count|
-            branch_total += 1
-            branch_covered += 1 if count > 0
-          end
-        end
+        bt, bc = count_branches(data)
+        branch_total += bt
+        branch_covered += bc
       end
 
-      pct = ->(c, t) { t > 0 ? (c.to_f / t * 100).round(1) : 0.0 }
       {
         total_lines: total, covered_lines: covered, missed_lines: total - covered,
-        coverage_pct: pct[covered, total],
+        coverage_pct: total > 0 ? percentage(covered, total) : 0.0,
         branch_total: branch_total, branch_covered: branch_covered,
-        branch_coverage_pct: pct[branch_covered, branch_total]
+        # nil, not 0.0, when no branch data was collected at all (SimpleCov
+        # without `enable_coverage :branch`): "0.0%" would read as "no branch
+        # is covered". Consumers render nil as "not collected".
+        branch_coverage_pct: branch_total > 0 ? percentage(branch_covered, branch_total) : nil
       }
+    end
+
+    def lines_of(data)
+      data.is_a?(Hash) ? data["lines"] : data
     end
 
     def count_coverage(lines_array)
       total = covered = 0
       (lines_array || []).each do |count|
-        next if count.nil?
+        next unless count.is_a?(Numeric) # nil = not executable
         total += 1
         covered += 1 if count > 0
       end
       [total, covered]
     end
 
+    # SimpleCov branch data: { condition => { arm => hit_count } }. Absent for
+    # line-only resultsets (a bare array, no "branches" key, or a null value).
+    def count_branches(data)
+      branches = data.is_a?(Hash) ? data["branches"] : nil
+      return [0, 0] unless branches.is_a?(Hash)
+
+      total = covered = 0
+      branches.each_value do |arms|
+        next unless arms.is_a?(Hash)
+
+        arms.each_value do |count|
+          total += 1
+          covered += 1 if count.to_i > 0
+        end
+      end
+      [total, covered]
+    end
+
+    def percentage(part, whole)
+      CoveragePct.of(part, whole)
+    end
+
     # ── Per-file coverage ──
 
+    # Memoised: five consumers (file_coverage, risk_scores, high_risk,
+    # over_tested, untested_hot_paths) read this list, and building it walks
+    # every line of every tracked file. The entries are shared between those
+    # consumers, so treat them as read-only (over_tested uses #merge).
     def file_coverage_list
+      @file_coverage_list ||= build_file_coverage_list
+    end
+
+    def build_file_coverage_list
       return [] unless @simplecov
 
       churn_files = @git_churn&.dig("files") || {}
 
       @simplecov.map do |abs_path, data|
-        lines = data.is_a?(Hash) ? data["lines"] : data
         relative = strip_to_relative(abs_path)
 
-        total, covered = count_coverage(lines)
-        cov_pct = total > 0 ? (covered.to_f / total * 100).round(1) : 0.0
+        total, covered = count_coverage(lines_of(data))
+        cov_pct = total > 0 ? percentage(covered, total) : 0.0
         churn = churn_files[relative] || 0
         risk = (churn * (100 - cov_pct)).round(0)
 
-        branches = data.is_a?(Hash) ? data.fetch("branches", {}) : {}
-        b_total = b_covered = 0
-        branches.each_value do |bd|
-          bd.each_value { |c| b_total += 1; b_covered += 1 if c > 0 }
-        end
-        branch_pct = b_total > 0 ? (b_covered.to_f / b_total * 100).round(1) : nil
+        b_total, b_covered = count_branches(data)
+        branch_pct = b_total > 0 ? percentage(b_covered, b_total) : nil
 
         {
           path: relative,
@@ -190,8 +236,215 @@ module TestReportKit
         duration_formatted: format_duration(summary["duration"]),
         example_count: summary["example_count"],
         failure_count: summary["failure_count"],
-        pending_count: summary["pending_count"]
+        pending_count: summary["pending_count"],
+        errors_outside_count: summary["errors_outside_of_examples_count"].to_i
       }
+    end
+
+    # ── Did the run finish? ──
+    #
+    # "0 failures" is not "all passing": RSpec counts an error raised while a spec
+    # file loads outside of the examples (and runs none of them), and a run that
+    # was killed leaves no results at all. Both used to show a green badge.
+    #
+    #   :passed   every example ran and none failed
+    #   :failed   at least one example failed
+    #   :errored  RSpec did not finish cleanly, whatever the failure count says
+    #   :unknown  there are no test results and nothing says why
+    #
+    # `detail` is one line for a reader; `messages` is what RSpec printed for the
+    # errors outside of examples. Both are untrusted text.
+    MAX_RUN_MESSAGES = 5
+    MAX_RUN_MESSAGE_BYTES = 4_000
+    ANSI_ESCAPE_RE = /\e\[[0-9;]*[A-Za-z]/
+    # "[node] " is what ParallelMerger puts before a shard's message.
+    RUN_OPTIONS_MESSAGE_RE = /\A(?:\[[^\]\n]*\] )?Run options:/
+    # How RSpec opens every error outside of an example: "An error occurred while
+    # loading ./spec/a_spec.rb.", "An error occurred in a `before(:suite)` hook."
+    NON_EXAMPLE_ERROR_RE = /An error occurred/
+    private_constant :MAX_RUN_MESSAGES, :MAX_RUN_MESSAGE_BYTES, :ANSI_ESCAPE_RE,
+                     :RUN_OPTIONS_MESSAGE_RE, :NON_EXAMPLE_ERROR_RE
+
+    def test_run
+      summary = @rspec.is_a?(Hash) && @rspec["summary"].is_a?(Hash) ? @rspec["summary"] : nil
+      facts = {
+        summary: summary,
+        errors: summary ? summary["errors_outside_of_examples_count"].to_i : 0,
+        failures: summary ? summary["failure_count"].to_i : 0,
+        examples: summary ? summary["example_count"].to_i : 0,
+        after_hook_errors: after_hook_error_count,
+        unfinished: unfinished_example_count,
+        short_runs: short_runs,
+        silent_nodes: node_names(@rspec.is_a?(Hash) ? @rspec["_nodes_without_results"] : nil),
+        exit_code: @resource_usage["rspec_exit_code"].is_a?(Integer) ? @resource_usage["rspec_exit_code"] : nil,
+        signal: @resource_usage["rspec_signal"].is_a?(String) && !@resource_usage["rspec_signal"].empty? ? utf8(@resource_usage["rspec_signal"]) : nil
+      }
+      status, detail, finished = test_run_verdict(facts)
+
+      {
+        status: status,
+        detail: detail,
+        # false: the results are incomplete. true with :errored: the examples
+        # have their results, and the process failed around them (an after
+        # hook, an at_exit hook).
+        finished: finished,
+        errors_outside_count: facts[:errors],
+        exit_code: facts[:exit_code],
+        signal: facts[:signal],
+        messages: status == :errored ? run_messages : []
+      }
+    end
+
+    # [status, detail, finished]. Order matters: what makes the results
+    # incomplete comes before what the examples themselves say, so a failing
+    # example on one node cannot hide a node that never reported.
+    def test_run_verdict(facts)
+      exit_code = facts[:exit_code]
+      failed_exit = exit_code && !exit_code.zero?
+
+      if facts[:signal]
+        nodes = node_names(@resource_usage["rspec_killed_nodes"])
+        [:errored, with_nodes("RSpec was killed by SIG#{facts[:signal]} before it finished (exit code #{exit_code || '?'})", nodes), false]
+      elsif facts[:errors].positive?
+        # An after(:context) or after(:suite) hook runs once its examples are
+        # done: the error fails the run and takes no result away.
+        after_hooks_only = facts[:after_hook_errors] >= facts[:errors] && facts[:unfinished].zero? && facts[:silent_nodes].empty?
+        if after_hooks_only && facts[:short_runs].any?
+          # The hook error is real, and it is not the news: examples are missing.
+          [:errored, short_run_detail(facts[:short_runs], exit_code), false]
+        else
+          where = after_hooks_only ? "in an after hook, once the examples had run" : "outside of examples"
+          [:errored, "#{count_of(facts[:errors], 'error')} occurred #{where}", after_hooks_only]
+        end
+      elsif facts[:silent_nodes].any?
+        [:errored, with_nodes("#{count_of(facts[:silent_nodes].size, 'node')} left no test results", facts[:silent_nodes]), false]
+      elsif facts[:unfinished].positive?
+        [:errored, "#{count_of(facts[:unfinished], 'example')} did not complete: the process exited inside an example", false]
+      elsif facts[:summary].nil?
+        failed_exit ? [:errored, "RSpec exited with code #{exit_code} and left no test results", false] : [:unknown, nil, false]
+      elsif facts[:short_runs].any?
+        [:errored, short_run_detail(facts[:short_runs], exit_code), false]
+      elsif facts[:failures].positive?
+        [:failed, nil, true]
+      elsif failed_exit
+        nodes = node_names(@resource_usage["rspec_failed_nodes"])
+        if facts[:examples].zero?
+          [:errored, with_nodes("RSpec exited with code #{exit_code} without running an example", nodes), false]
+        elsif expected_examples_known?
+          # Every example it set out to run has a result: what failed came after.
+          [:errored, with_nodes("RSpec exited with code #{exit_code} after every example ran without a failure " \
+                                "(an at_exit hook can do this: SimpleCov's minimum coverage, for one)", nodes), true]
+        else
+          # Results written by an older version do not say how many examples
+          # RSpec meant to run: the wording does not promise that all of them did.
+          [:errored, with_nodes("RSpec exited with code #{exit_code} without reporting a failure " \
+                                "(an at_exit hook can do this: SimpleCov's minimum coverage, for one)", nodes), true]
+        end
+      else
+        [:passed, nil, true]
+      end
+    end
+
+    # Runs that ended with fewer finished examples than they set out to run and
+    # without a failure of their own: [[node or nil, finished, expected], ...].
+    # An `exit` in a before(:context) or before(:suite) hook does this, and so
+    # does an interrupt; RSpec then writes a summary with 0 failures, and may
+    # exit 0. A run with a failure is left alone: `--fail-fast` stops early on
+    # purpose. The expected number comes from the runner (rspec_example_count.rb);
+    # without it nothing is claimed.
+    def short_runs
+      examples = @rspec.is_a?(Hash) && @rspec["examples"].is_a?(Array) ? @rspec["examples"].grep(Hash) : nil
+      return [] unless examples
+
+      by_node = @resource_usage["rspec_expected_examples_by_node"]
+      runs =
+        if by_node.is_a?(Hash)
+          grouped = examples.group_by { |example| example["_node"] }
+          by_node.map { |node, expected| [utf8(node.to_s), grouped[node] || [], expected] }
+        else
+          [[nil, examples, @resource_usage["rspec_expected_examples"]]]
+        end
+
+      runs.filter_map do |node, node_examples, expected|
+        next unless expected.is_a?(Integer)
+        next if node_examples.any? { |example| example["status"] == "failed" }
+
+        finished = node_examples.count { |example| FINAL_EXAMPLE_STATUSES.include?(example["status"]) }
+        [node, finished, expected] if finished < expected
+      end
+    end
+
+    def short_run_detail(runs, exit_code)
+      ended = exit_code && !exit_code.zero? ? "RSpec exited with code #{exit_code}" : "RSpec stopped"
+      why = "without reporting a failure: a hook that calls exit, or an interrupt, does this"
+      node, finished, expected = runs.first
+      return "#{ended} after #{finished} of #{count_of(expected, 'example')} #{why}" if runs.size == 1 && node.nil?
+
+      nodes = runs.map { |name, done, total| "#{name} (#{done} of #{count_of(total, 'example')})" }
+      with_nodes("#{count_of(runs.size, 'node')} stopped before running every example #{why}", nodes)
+    end
+
+    # Whether the runner recorded how many examples RSpec set out to run, for
+    # the run or for every node of a merge that reported an exit code.
+    def expected_examples_known?
+      by_node = @resource_usage["rspec_expected_examples_by_node"]
+      return @resource_usage["rspec_expected_examples"].is_a?(Integer) unless by_node.is_a?(Hash)
+
+      failed = node_names(@resource_usage["rspec_failed_nodes"])
+      failed.any? && failed.all? { |node| by_node[node].is_a?(Integer) }
+    end
+
+    # RSpec gives an example one of three final statuses. One without any is an
+    # example the process exited in (`exit` reached from code under test): RSpec
+    # still writes its summary and exits 0, with every later example missing.
+    FINAL_EXAMPLE_STATUSES = %w[passed failed pending].freeze
+    private_constant :FINAL_EXAMPLE_STATUSES
+
+    def unfinished_example_count
+      examples = @rspec.is_a?(Hash) ? @rspec["examples"] : nil
+      return 0 unless examples.is_a?(Array)
+
+      examples.count { |example| example.is_a?(Hash) && !FINAL_EXAMPLE_STATUSES.include?(example["status"]) }
+    end
+
+    # How many of RSpec's errors outside of examples came from an
+    # after(:context) or after(:suite) hook, going by how RSpec words them.
+    AFTER_HOOK_ERROR_RE = /An error occurred in an? `after\(:(?:context|all|suite)\)` hook/
+    private_constant :AFTER_HOOK_ERROR_RE
+
+    def after_hook_error_count
+      messages = @rspec.is_a?(Hash) ? Array(@rspec["messages"]).grep(String) : []
+      messages.count { |message| utf8(message).match?(AFTER_HOOK_ERROR_RE) }
+    end
+
+    def node_names(value)
+      Array(value).grep(String).map { |name| utf8(name) }
+    end
+
+    def with_nodes(detail, nodes)
+      nodes.empty? ? detail : "#{detail} — #{nodes.size == 1 ? 'node' : 'nodes'}: #{nodes.join(', ')}"
+    end
+
+    def count_of(number, noun)
+      "#{number} #{number == 1 ? noun : "#{noun}s"}"
+    end
+
+    # The messages that explain a run that went wrong, the ones about an error
+    # first. RSpec files everything it says outside of an example under
+    # "messages": the load error, and also "Run options: include {...}" for any
+    # suite that filters by tag — once per shard in a merged report, which would
+    # fill the few lines shown before the error is reached.
+    def run_messages
+      messages = @rspec.is_a?(Hash) ? Array(@rspec["messages"]).grep(String) : []
+      texts = messages.filter_map do |message|
+        text = utf8(message).gsub(ANSI_ESCAPE_RE, "").strip
+        text unless text.empty? || text.match?(RUN_OPTIONS_MESSAGE_RE)
+      end
+
+      errors, others = texts.partition { |text| text.match?(NON_EXAMPLE_ERROR_RE) }
+      (errors + others).first(MAX_RUN_MESSAGES).map do |text|
+        text.bytesize > MAX_RUN_MESSAGE_BYTES ? "#{text.byteslice(0, MAX_RUN_MESSAGE_BYTES).scrub('')}…" : text
+      end
     end
 
     # ── Slowest tests ──
@@ -214,6 +467,12 @@ module TestReportKit
         .map { |e| map_test(e) }
     end
 
+    # With `--force-color` RSpec colours the diff inside a failure message, and
+    # the escape codes would be printed as they are in the dashboard and report.md.
+    def without_ansi(text)
+      text.is_a?(String) ? utf8(text).gsub(ANSI_ESCAPE_RE, "") : text
+    end
+
     def map_test(e)
       exc = e["exception"]
       {
@@ -222,7 +481,7 @@ module TestReportKit
         duration: (e["run_time"] || 0).round(2),
         status: e["status"],
         slow: (e["run_time"] || 0) >= @config.slow_test_threshold,
-        exception: exc ? { class: exc["class"], message: exc["message"], backtrace: (exc["backtrace"] || [])[0..7] } : nil
+        exception: exc ? { class: exc["class"], message: without_ansi(exc["message"]), backtrace: (exc["backtrace"] || [])[0..7] } : nil
       }
     end
 
@@ -285,7 +544,7 @@ module TestReportKit
       stats = (@factory_prof["stats"] || []).map do |s|
         cascade_ratio = s["top_level_count"].to_i > 0 ? (s["total_count"].to_f / s["top_level_count"]).round(1) : 0
         dep_per_call = [(cascade_ratio - 1).round(1), 0].max
-        time_val = s["total_time"].is_a?(Numeric) ? s["total_time"] : 0
+        time_val = parse_factory_time(s["total_time"])
         count_pct = grand_total > 0 ? (s["total_count"].to_f / grand_total * 100).round(1) : 0
         time_pct = grand_time > 0 ? (time_val / grand_time * 100).round(1) : 0
         stub_saves = (s["total_count"] * 0.5).round
@@ -360,21 +619,30 @@ module TestReportKit
       file_coverage_list.select { |f| f[:churn] > 5 && f[:coverage_pct] < 70 }
     end
 
+    # Coverage > 90% and more than 10s spent in the file's own specs. "Own
+    # specs" is the same mapping the PR scope uses (candidate_spec_paths), so
+    # the two features cannot disagree about which spec belongs to a file.
     def over_tested_files
       return [] unless @rspec && @rspec["examples"]
 
       file_times = Hash.new(0.0)
       @rspec["examples"].each do |e|
-        file_times[e["file_path"]] += (e["run_time"] || 0)
+        file_times[normalize_spec_path(e["file_path"])] += (e["run_time"] || 0).to_f
       end
 
-      file_coverage_list.select do |f|
-        spec_path = "./spec/#{f[:path].sub('app/', '').sub('.rb', '_spec.rb')}"
-        f[:coverage_pct] > 90 && (file_times[spec_path] || 0) > 10
-      end.map do |f|
-        spec_path = "./spec/#{f[:path].sub('app/', '').sub('.rb', '_spec.rb')}"
-        f.merge(total_test_time: (file_times[spec_path] || 0).round(1))
+      file_coverage_list.filter_map do |f|
+        next unless f[:coverage_pct] > 90
+
+        test_time = candidate_spec_paths(f[:path]).sum { |spec_path| file_times.fetch(spec_path, 0.0) }
+        next unless test_time > 10
+
+        f.merge(total_test_time: test_time.round(1))
       end
+    end
+
+    # RSpec reports "./spec/x_spec.rb"; candidate_spec_paths yields "spec/x_spec.rb".
+    def normalize_spec_path(file_path)
+      file_path.to_s.sub(%r{\A\./}, "")
     end
 
     def false_security_files
@@ -390,11 +658,17 @@ module TestReportKit
           location: suite["location"],
           description: suite["description"],
           total_time: suite["total_time"],
-          hook_time: suite["before_time"],
+          hook_time: hook_time(suite),
           example_time: suite["example_time"],
           hook_pct: hook_pct.round(1)
         }
       end
+    end
+
+    # Hook % is before + let, so the time shown next to it is their sum as well.
+    def hook_time(suite)
+      seconds = parse_factory_time(suite["before_time"]) + parse_factory_time(suite["let_time"])
+      format("%02d:%06.3f", (seconds / 60).floor, seconds % 60)
     end
 
     def untested_hot_paths
@@ -420,21 +694,46 @@ module TestReportKit
     # ── Helpers ──
 
     def strip_to_relative(abs_path)
-      abs_path.sub(%r{^#{Regexp.escape(@config.project_root)}/?}, "")
+      utf8(abs_path).sub(project_root_prefix, "")
     end
 
+    # project_root defaults to Dir.pwd, which is tagged with the locale's
+    # encoding: ASCII-8BIT when no locale is set. A regexp built from that does
+    # not match the UTF-8 paths SimpleCov reports as soon as the directory name
+    # has a non-ASCII character, so the root is read as UTF-8 first.
+    def project_root_prefix
+      @project_root_prefix ||= %r{\A#{Regexp.escape(utf8(@config.project_root))}/?}
+    end
+
+    # "—" for anything but a finite number: #floor raises FloatDomainError on
+    # infinity, which a JSON file can carry (1e999 parses to it).
     def format_duration(seconds)
-      return "—" unless seconds
+      return "—" unless seconds.is_a?(Numeric) && seconds.to_f.finite?
 
       mins = (seconds / 60).floor
       secs = (seconds % 60).floor
       mins > 0 ? "#{mins}m #{secs}s" : "#{secs}s"
     end
 
-    def parse_factory_time(str)
-      return str if str.is_a?(Numeric)
-      return 0 unless str.is_a?(String)
-      str.sub(/s$/, "").to_f
+    # Seconds as a Float. 0.0 for anything that is not a duration (missing,
+    # malformed, negative, not finite), which every caller turns into a 0% share
+    # or a 0s saving. String#to_f alone is not enough: it stops at the first ":"
+    # and reads "00:45.230" as 0.0.
+    def parse_factory_time(value)
+      seconds =
+        case value
+        when Integer, Float then value.to_f
+        when String then parse_factory_time_text(utf8(value).strip)
+        end
+      seconds&.finite? && seconds.positive? ? seconds : 0.0
+    end
+
+    def parse_factory_time_text(text)
+      if text.match?(FACTORY_TIME_CLOCK_RE)
+        text.split(":").inject(0.0) { |seconds, part| (seconds * 60) + part.to_f }
+      elsif (match = text.match(FACTORY_TIME_SECONDS_RE))
+        match[1].to_f
+      end
     end
   end
 end

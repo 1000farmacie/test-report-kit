@@ -4,6 +4,179 @@ All notable changes to `test_report_kit` are documented in this file. Format fol
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-07
+
+Upgrade notes — numbers that change without any change in your code:
+
+- **Branch coverage is now really collected** when the gem generates the SimpleCov
+  setup. It was reported as 0% before. It costs memory; `config.branch_coverage = false`
+  turns it off.
+- **Line coverage can drop to its true value** on SimpleCov 1.x: files that no test
+  loaded are now counted as uncovered, as SimpleCov's own report does.
+- **Factory counts in a merged report halve** to their true value (each shard's
+  FactoryProf file was read twice).
+- **Peak memory is the RSpec process's**, not the launcher's, so the figure rises.
+- **Enabled gates fail when they cannot be evaluated**, and are applied by
+  `generate` and `merge` too.
+- **A run that did not finish is no longer "all passing".** A spec file that fails to
+  load, or an RSpec process that is killed, now shows "run did not finish" with the
+  reason. `summary.json` has `test_run_status`.
+- **A run that RSpec exits 0 from but that did not finish now exits 1**: an `exit` reached
+  inside an example, or in a `before` hook, with the remaining examples missing.
+- **Coverage is never shown as 100% while a line is uncovered** (99.96% rounds to 99.9),
+  so a threshold of 100 means what it says.
+- **Only the top-level `spec/`, `config/`, `db/` and `vendor/` directories are left out**
+  of coverage by the generated SimpleCov setup. `app/services/vendor/x.rb` used to be
+  dropped with them.
+
+### Added
+- **`test_report_kit` executable** (`bundle exec test_report_kit full|coverage|profile|generate|merge`).
+  Runs the same commands as the rake tasks without booting the host application, so a CI
+  job that only merges artifacts needs no database or Redis. Settings come from
+  `--config PATH`, `config/test_report_kit.rb` or `.test_report_kit.rb`.
+- **`config.branch_coverage`** (default `true`) controls branch coverage in the generated
+  SimpleCov setup.
+- **Branch name on detached checkouts.** When git answers `HEAD` (pull requests in GitHub
+  Actions), the report uses `GITHUB_HEAD_REF`, then `GITHUB_REF_NAME`. `TEST_REPORT_BRANCH`
+  still wins.
+- **`DiffCoverage#unavailable_reason`** tells "nothing to check" apart from "could not be
+  computed" (base branch not fetched, git failing, git missing). The reason is printed
+  once, shown in `report.md` and the dashboard, and written to `summary.json` as
+  `diff_coverage_unavailable_reason`.
+- **CI for the gem itself**: the suite runs on Ruby 3.1–3.4, and once without a UTF-8 locale.
+
+### Fixed
+- **The report said "all passing" when RSpec had not finished.** A spec file that failed
+  to load left "0 examples, 0 failures" and a green badge; so did a killed run, and after
+  a merge the shard simply disappeared. The runner now records how RSpec ended
+  (`rspec_exit_code`, `rspec_signal` in `resource_usage.json`), and the dashboard,
+  `report.md` and `summary.json` (`test_run_status`, `errors_outside_of_examples`,
+  `rspec_exit_code`) say that the run did not finish, why, and what RSpec printed. A
+  merged report keeps the shard in the Parallel tab and names it. The same goes for a
+  run that stops inside an example (`exit` reached from code under test: RSpec exits 0
+  with the remaining examples missing). A green run that exits non-zero afterwards
+  (SimpleCov's `minimum_coverage`) is reported as "exited with an error", with complete
+  results.
+  Of what RSpec printed, the errors come first and its "Run options" lines are left
+  out: a suite that filters by tag has one per shard, enough to fill the few lines shown.
+- **A run cut short without a failure read "all passing".** `exit` in a `before(:all)` or
+  `before(:suite)` hook, or an interrupt, leaves a summary with 0 failures, and often exit
+  code 0. The RSpec child now writes down how many examples it sets out to run
+  (`rspec_expected_examples` in `resource_usage.json`, per node after a merge), and a run
+  with fewer results and no failure of its own is `errored`: "RSpec stopped after 2 of 40
+  examples". A run that `--fail-fast` stopped is still `failed`. The run commands exit 1
+  for a run their own report calls unfinished, also when RSpec exited 0.
+  `config.verify_example_count = false` switches the check off.
+- **A relative `project_root`** (`"."` in a config file) made every changed file "not
+  loaded" in diff coverage. It is made absolute when assigned.
+- **An error in an `after(:all)` / `after(:suite)` hook was worded "did not finish"**,
+  with "results below are incomplete", although every example had run. It now reads
+  "exited with an error".
+- **Merging by the inner `tmp/test_report` directories** reported a healthy run as
+  "1 node left no test results — node: test_report".
+- **Merged reports**: the "killed by SIGKILL (exit code N)" line could pair one node's
+  signal with another node's exit code; a node that ran nothing dragged the balance
+  average down and flagged every healthy node; a line that one result marked as not
+  executable and another as never run was counted as uncovered, where SimpleCov's own
+  merge leaves it out.
+- **Suites whose description contains parentheses** (`RSpec.describe "Orders (admin)"`)
+  were missing from the EventProf and RSpecDissect tables.
+- **`report.md`**: a failure message or a changed source line could close its code block
+  early; colour escapes in failure messages were shown raw (`--force-color`); "1 examples";
+  an empty "Branch: | SHA:" header outside a git checkout.
+- **Dashboard**: sorting the Factory Health or Slowest Examples table left the rows
+  unable to expand; GitHub links to a path containing `#`, `?` or `%` pointed elsewhere;
+  "1m 60s"; the churn column said "90d" whatever `churn_days` was; the standalone
+  command embedded diff-coverage files as text instead of objects in the page's data.
+- **Branch coverage was always 0% and boot-loaded files were missing** when the host's
+  `rails_helper.rb` started SimpleCov. RSpec loads what `.rspec` requires before
+  command-line `--require`s, so the host's `SimpleCov.start` ran first and the gem's
+  could no longer enable branches. The generated setup is now loaded before RSpec starts.
+- **"Diff Coverage N/A (gate 90% — FAIL)"** for changes with no executable line. The
+  report now says there is no verdict.
+- **Coverage gates were skipped** by `test_report:generate` and `test_report:merge`, and
+  passed when there was no coverage data or the diff could not be computed.
+- **A killed RSpec run crashed the rake task** with a `TypeError`. It now reports the
+  signal, hints at out-of-memory for `SIGKILL`, still writes the report and exits with
+  128 + signal number.
+- **Peak memory was the rake process's own**, not the test run's.
+- **Merged reports lost data**: FactoryProf total time was always `0.0s`, EventProf and
+  RSpecDissect totals and per-suite times were dropped, and branch hit counts from
+  several SimpleCov results overwrote each other instead of adding up.
+- **Reports crashed without a UTF-8 locale** (`LANG` unset or `C`) on the first
+  non-ASCII byte in a template, source file, git diff or test output. Everything is read
+  as UTF-8 and invalid bytes are replaced.
+- **`report.md` truncation** could cut inside a multi-byte character (which then crashed
+  the dashboard) and inside a code block (so the truncation notice rendered as code). It
+  now cuts on a line boundary and closes an open block.
+- **Factory time share was 0% on a single run**: FactoryProf's `MM:SS.mmm` total was
+  parsed as zero.
+- **The Parallel tab crashed** when every node's duration was zero.
+- **Source links were broken** when `github_url` ended with a slash, and short SHAs were
+  cut to seven characters even when git needed more to be unambiguous.
+- **Changed Ruby files with non-ASCII names** were silently left out of diff coverage.
+- **`git diff` settings in the user's git config** (`diff.noprefix`,
+  `diff.mnemonicPrefix`, external diff tools) made every diff look empty.
+- **A `.resultset.json` that is not a JSON object** raised instead of being skipped.
+- **The RSpecDissect tables were empty on test-prof 1.5 and later**, which prints one
+  list ("setup of total / count, before / before let / lazy let") instead of two. Both
+  layouts are read.
+- **FactoryProf data was not read on test-prof 1.7**, which wraps its JSON in an
+  envelope (`profiler`, `schema_version`, `data`).
+- **Shards that ran under different checkout directories** (self-hosted and hosted
+  runners in one matrix) produced a merged coverage with every file twice, or with
+  files counted as never loaded although another shard had run them. Paths from another
+  root are mapped onto this project.
+- **Diff coverage counted unchanged lines** when the git config set
+  `diff.interHunkContext`.
+- **Churn was 0 for files with non-ASCII names** (git printed them quoted).
+- **Merged peak memory was 0 MB** when no node could sample it; it is `null`.
+- **"Hook time" on the Insights tab** showed only the `before` part while the percentage
+  next to it included `let`. It is the sum of both.
+- **A `<!--` in a changed source line** could stop the dashboard's script from running.
+  The markdown downloaded from the dashboard is now `report.md` byte for byte.
+- **A non-finite number** (`Infinity`, `NaN`) in the metrics aborted `summary.json`; it is
+  written as `null`.
+- **A branch name with backticks** (on a pull request the name is the author's choice)
+  left its code span in `report.md`, so part of it was rendered as markdown in the PR
+  comment; a file name with `)` did the same through its link. Branch, SHA and file
+  paths are written as code spans, and link targets are percent-encoded.
+- **`TEST_REPORT_SPECS` with `POSIXLY_CORRECT` set** made RSpec load `--format` as a spec
+  file. Options now come before the paths.
+- **Numbers read from JSON artifacts were printed unescaped** in about twenty places of
+  the dashboard. A string in their place could inject markup.
+- **A carriage return or a NUL byte in a failure message** made the markdown downloaded
+  from the dashboard differ from `report.md`. The report uses LF throughout and drops
+  NUL.
+- **The standalone command could not load a config file** whose path was not valid UTF-8
+  from a directory with a non-ASCII name, and the rake tasks crashed in such a directory
+  when no UTF-8 locale was set.
+- **A previous run's `rspec_results.json` was reported** when RSpec died before writing a
+  new one.
+- **A host that assigns `config.backtrace_exclusion_patterns`** got the launcher's own
+  `-e:1` frames at the end of every failure backtrace.
+
+### Changed
+- `summary.json`: `branch_coverage_pct` is `null` (not `0.0`) when no branch data was
+  collected, and `peak_memory_mb` is `null` when it could not be sampled. The dashboard
+  and `report.md` show "—" or leave the row out.
+- `rake test_report:merge` prints "No artifact directories found" to stderr, accepts an
+  existing directory whose name contains glob characters, and reads one FactoryProf file
+  per node.
+- The generated SimpleCov setup uses `skip` / `group` on SimpleCov 1.x, which no longer
+  prints ten deprecation warnings per run.
+- Over-tested detection maps a source file to its specs the same way the PR section does
+  (`app/**` and `lib/**` only).
+- The standalone command prints a note when it finds no config file and the bundle's
+  Gemfile is in another directory: it takes the current directory as the project.
+- README: the non-Rails Rakefile snippet defines the `:environment` task the tasks need,
+  and the standalone report job uses the same artifact names as the full example.
+- A warning says how many tracked files that no test loaded could not be read on this
+  machine (and are therefore left out of coverage).
+
+### Removed
+- Two unreferenced screenshots from the repository root.
+
 ## [0.4.4] - 2026-09-11
 
 ### Security

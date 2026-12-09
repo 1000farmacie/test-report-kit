@@ -2,6 +2,8 @@
 
 require "open3"
 require "set"
+require_relative "text"
+require_relative "coverage_pct"
 
 module TestReportKit
   # Computes coverage for lines changed in the current branch against a base ref
@@ -14,9 +16,12 @@ module TestReportKit
   # than a "your coverage didn't drop vs main" gate. For the latter, persist
   # summary.json from main runs and compare client-side.
   class DiffCoverage
-    HUNK_HEADER_RE = /^@@\s+-\d+(?:,\d+)?\s+\+(\d+)(?:,(\d+))?\s+@@/
-    DIFF_FILE_RE   = /^diff --git a\/.+ b\/(.+)$/
-    RUBY_APP_RE    = /\A(?:app|lib)\/.+\.rb\z/
+    include Text
+
+    HUNK_HEADER_RE     = /^@@\s+-\d+(?:,\d+)?\s+\+(\d+)(?:,(\d+))?\s+@@/
+    DIFF_HEADER_PREFIX = "diff --git "
+    DIFF_FILE_RE       = /^diff --git a\/.+ b\/(.+)$/
+    RUBY_APP_RE        = /\A(?:app|lib)\/.+\.rb\z/
 
     # `diff_base_branch` reaches git as an argument, so it is validated before use.
     # Git refname rules permit `;`, `|`, `&` and `$()` — and `${IFS}` sidesteps the
@@ -30,6 +35,15 @@ module TestReportKit
     # Unicode letters are deliberately allowed — `développement` and `主分支` are
     # valid branch names, and rejecting them would silently disable the gate.
     BASE_REF_RE = %r{\A[\p{L}\p{N}_][\p{L}\p{N}._/+-]*\z}
+
+    # How much of git's own error message #unavailable_reason quotes.
+    GIT_ERROR_MAX_LENGTH = 200
+
+    # git may print warnings and hints before the line that says why it gave up.
+    GIT_FAILURE_LINE_RE = /\A(?:fatal|error):/i
+    GIT_NOISE_LINE_RE   = /\A(?:warning|hint):/i
+
+    private_constant :GIT_ERROR_MAX_LENGTH, :GIT_FAILURE_LINE_RE, :GIT_NOISE_LINE_RE
 
     Result = Struct.new(
       :base_branch, :base_sha, :head_sha,
@@ -46,16 +60,34 @@ module TestReportKit
       keyword_init: true
     )
 
+    # Why the last #call could not compute diff coverage: nil when the diff was
+    # computed — including an empty diff, or one that touches no app/ or lib/ Ruby
+    # file — otherwise a short human-readable String (base branch not found, git
+    # diff failed, git missing, invalid branch name).
+    #
+    # #call returns nil both for "nothing changed" and for "could not tell", and
+    # only this tells them apart. A gate that reads nil as "nothing to check" must
+    # look here first, or a shallow clone passes it.
+    attr_reader :unavailable_reason
+
     def initialize(coverage_data:, config: TestReportKit.configuration)
       @coverage_data = coverage_data
       @config = config
       @coverage_index = build_coverage_index
+      @unavailable_reason = nil
     end
 
     def call
-      diff_text = run_git_diff
-      return nil if diff_text.nil? || diff_text.strip.empty?
+      @unavailable_reason = nil
 
+      diff_text = run_git_diff
+      if diff_text.nil?
+        # run_git_diff says why; this covers a nil that arrives without a reason.
+        unavailable!("git diff failed") unless @unavailable_reason
+        return nil
+      end
+
+      # Empty for an empty diff as well as for one with no app/ or lib/ Ruby file.
       changed_files = parse_git_diff(diff_text)
       return nil if changed_files.empty?
 
@@ -65,7 +97,7 @@ module TestReportKit
       total_executable  = file_results.sum { |f| f.covered_lines.size + f.uncovered_lines.size }
       total_covered     = file_results.sum { |f| f.covered_lines.size }
       total_uncovered   = file_results.sum { |f| f.uncovered_lines.size }
-      pct = total_executable > 0 ? (total_covered.to_f / total_executable * 100).round(1) : nil
+      pct = total_executable > 0 ? CoveragePct.of(total_covered, total_executable) : nil
 
       Result.new(
         base_branch: @config.diff_base_branch,
@@ -86,10 +118,13 @@ module TestReportKit
       files = {}
       current_file = nil
 
-      diff_text.each_line do |line|
-        if (match = line.match(DIFF_FILE_RE))
-          candidate = match[1]
-          current_file = RUBY_APP_RE.match?(candidate) ? candidate : nil
+      utf8(diff_text).each_line do |line|
+        if line.start_with?(DIFF_HEADER_PREFIX)
+          # Every header ends the file before it, including one DIFF_FILE_RE cannot
+          # read (see #run_git_diff for which). The hunks under such a header then
+          # belong to no file, rather than being counted as lines of the previous one.
+          candidate = line[DIFF_FILE_RE, 1]
+          current_file = candidate&.match?(RUBY_APP_RE) ? candidate : nil
         elsif current_file && (match = line.match(HUNK_HEADER_RE))
           start_line = match[1].to_i
           count = (match[2] || "1").to_i
@@ -131,7 +166,7 @@ module TestReportKit
       end
 
       executable = covered.size + uncovered.size
-      pct = executable > 0 ? (covered.size.to_f / executable * 100).round(1) : nil
+      pct = executable > 0 ? CoveragePct.of(covered.size, executable) : nil
 
       FileCoverage.new(
         path: relative_path,
@@ -148,10 +183,9 @@ module TestReportKit
     def build_uncovered_content(relative_path, uncovered)
       return [] if uncovered.empty?
 
-      source_path = File.join(@config.project_root, relative_path)
-      return [] unless File.exist?(source_path)
+      source_lines = read_source_lines(File.join(@config.project_root, relative_path))
+      return [] if source_lines.empty?
 
-      source_lines = File.readlines(source_path, chomp: true)
       content = []
       emitted = Set.new
 
@@ -181,13 +215,24 @@ module TestReportKit
       content
     end
 
+    # Always UTF-8 (minus a byte order mark), never the locale's encoding: with no
+    # UTF-8 locale Ruby reads files as US-ASCII and the first accented character
+    # makes the line unusable. Invalid bytes are replaced rather than raised on.
+    def read_source_lines(source_path)
+      return [] unless File.file?(source_path)
+
+      File.read(source_path, encoding: "BOM|UTF-8").scrub.lines(chomp: true)
+    rescue SystemCallError
+      []
+    end
+
     def group_consecutive_lines(lines)
       return [] if lines.empty?
       lines.sort.chunk_while { |a, b| b == a + 1 }.to_a
     end
 
     def find_coverage(absolute_path)
-      relative = absolute_path.sub(%r{^#{Regexp.escape(@config.project_root)}/?}, "")
+      relative = utf8(absolute_path).sub(%r{^#{Regexp.escape(utf8(@config.project_root))}/?}, "")
       @coverage_index[absolute_path] || @coverage_index[relative]
     end
 
@@ -199,7 +244,7 @@ module TestReportKit
         lines = data.is_a?(Hash) ? data["lines"] : data
         index[path] = lines
         # Also index by relative path suffix
-        relative = path.sub(%r{^#{Regexp.escape(@config.project_root)}/?}, "")
+        relative = utf8(path).sub(%r{^#{Regexp.escape(utf8(@config.project_root))}/?}, "")
         index[relative] = lines
       end
       index
@@ -207,10 +252,35 @@ module TestReportKit
 
     def run_git_diff
       base = resolve_base_ref
-      return nil unless base
+      unless base
+        # Already announced if this is the call that resolved (and rejected) the ref.
+        unavailable!(@base_ref_failure || "the base branch could not be resolved") unless @unavailable_reason
+        return nil
+      end
 
-      git_capture("diff", "#{base}...HEAD", "--unified=0", "--no-color",
-                  "--diff-filter=ACMR", "--find-renames")
+      # The prefixes and --no-ext-diff pin the output to the shape DIFF_FILE_RE
+      # expects. A `diff.noprefix`, `diff.mnemonicPrefix` or `diff.external` setting
+      # would otherwise yield a diff in which no file is recognised — reported as
+      # "no changes", with nothing to say why.
+      #
+      # core.quotePath=false is there for the same reason. By default git writes a
+      # path that has non-ASCII bytes as a quoted, octal-escaped string
+      # (`diff --git "a/app/models/caff\303\250.rb" "b/app/models/caff\303\250.rb"`),
+      # and quotes one side only when a rename has such a name on one side only;
+      # DIFF_FILE_RE matches neither. Unquoted, the header carries the path's own
+      # bytes, which #parse_git_diff reads as UTF-8. `-c` on the command line
+      # overrides every configuration file.
+      #
+      # git quotes a path that has a double quote, a backslash or a control
+      # character in it whatever the setting. DIFF_FILE_RE does not match those
+      # headers, so such a file is left out of diff coverage.
+      diff = git_capture("-c", "core.quotePath=false",
+                         "diff", "#{base}...HEAD", "--unified=0", "--no-color",
+                         "--diff-filter=ACMR", "--find-renames",
+                         "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/",
+                         "--inter-hunk-context=0")
+      unavailable!(git_diff_failure) if diff.nil?
+      diff
     end
 
     # Memoised so a run resolves the base ref once instead of per call site, and so
@@ -232,14 +302,66 @@ module TestReportKit
         # Never fail silently here. A rejected ref disables diff coverage, and the
         # dashboard renders that identically to "this branch has no diff" — so
         # without this line a typo'd or exotic branch name looks like a passing gate.
-        warn "TestReportKit: diff_base_branch #{base.inspect} is not a usable branch name — skipping diff coverage"
-        return nil
+        return base_ref_unavailable!("diff_base_branch #{base.inspect} is not a usable branch name")
       end
 
       [base, "origin/#{base}"].each do |ref|
         result = git_capture("rev-parse", "--verify", ref).to_s.strip
         return result[0..11] unless result.empty?
       end
+
+      # Same silence, different cause: a shallow or single-branch CI checkout has
+      # neither `main` nor `origin/main`, and used to look like "no changes".
+      base_ref_unavailable!(
+        repository_unusable_reason ||
+          "base branch #{base.inspect} was not found locally or as origin/#{base} (shallow or single-branch clone?)"
+      )
+    end
+
+    # `rev-parse --verify` fails the same way whether the ref is missing or git
+    # will not touch the repository at all (a checkout owned by another user, as
+    # in a bind-mounted container: "detected dubious ownership"). Asking a
+    # question that does not involve the ref tells the two apart, in any
+    # language git answers in: nil when git reads the repository fine.
+    def repository_unusable_reason
+      unusable = git_unusable_reason
+      return unusable if unusable
+      return nil if git_capture("rev-parse", "--git-dir")
+
+      git_unusable_reason || ["git cannot use this repository", @last_git_error.to_s].reject(&:empty?).join(": ")
+    end
+
+    def base_ref_unavailable!(reason)
+      @base_ref_failure = reason
+      unavailable!(reason)
+    end
+
+    def git_diff_failure
+      unusable = git_unusable_reason
+      return unusable if unusable
+
+      reason = "git diff against base branch #{@config.diff_base_branch.to_s.inspect} failed"
+      detail = @last_git_error.to_s
+      return reason if detail.empty?
+
+      reason = "#{reason}: #{detail}"
+      detail.include?("no merge base") ? "#{reason} (shallow clone?)" : reason
+    end
+
+    # A cause that has nothing to do with the ref being asked about.
+    def git_unusable_reason
+      case @last_git_error
+      when :not_installed then "git is not installed or not on PATH"
+      when :not_runnable then "git could not be run"
+      when /not a git repository/i then "the working directory is not a git repository"
+      end
+    end
+
+    # Records why diff coverage is unavailable and says so once on stderr. Returns
+    # nil so a caller can `return unavailable!(...)`.
+    def unavailable!(reason)
+      @unavailable_reason = reason
+      warn "TestReportKit: #{reason} — skipping diff coverage"
       nil
     end
 
@@ -256,12 +378,34 @@ module TestReportKit
 
     # Runs git in argv form so arguments are passed to execve directly and are
     # never parsed by a shell. Returns nil on non-zero exit or a missing binary,
-    # matching the previous backtick behaviour (callers treat nil as "no git").
+    # matching the previous backtick behaviour (callers treat nil as "no git");
+    # the line of git's complaint that says why is kept for #unavailable_reason.
     def git_capture(*args)
-      stdout, _stderr, status = Open3.capture3("git", *args)
-      status.success? ? stdout : nil
+      stdout, stderr, status = Open3.capture3("git", *args)
+      if status.success?
+        @last_git_error = nil
+        utf8(stdout)
+      else
+        @last_git_error = git_failure_line(stderr)
+        nil
+      end
     rescue Errno::ENOENT
+      @last_git_error = :not_installed
       nil
+    rescue SystemCallError
+      @last_git_error = :not_runnable
+      nil
+    end
+
+    # The `fatal:` or `error:` line when there is one. Failing that (git can be
+    # localised), the first line that is not a warning or a hint, then the first
+    # line of any kind.
+    def git_failure_line(stderr)
+      lines = utf8(stderr).each_line.map(&:strip).reject(&:empty?)
+      line = lines.find { |candidate| candidate.match?(GIT_FAILURE_LINE_RE) } ||
+             lines.find { |candidate| !candidate.match?(GIT_NOISE_LINE_RE) } ||
+             lines.first
+      line.to_s[0, GIT_ERROR_MAX_LENGTH]
     end
   end
 end

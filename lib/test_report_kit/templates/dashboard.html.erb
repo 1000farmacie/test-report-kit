@@ -68,6 +68,10 @@
   .badge-pass::before { background: var(--green); }
   .badge-fail { background: var(--red-dim); color: var(--red); border: 1px solid rgba(239, 68, 68, 0.2); }
   .badge-fail::before { background: var(--red); }
+  .badge-unknown { background: var(--bg-elevated); color: var(--text-muted); border: 1px solid var(--border); }
+  .badge-unknown::before { background: var(--text-muted); }
+  .run-alert { margin: 0 0 20px; padding: 14px 18px; border-radius: 8px; background: var(--red-dim); border: 1px solid rgba(239, 68, 68, 0.3); color: var(--red); font-family: var(--mono); font-size: 12px; overflow-wrap: anywhere; }
+  .run-alert pre { margin: 10px 0 0; padding: 10px 12px; border-radius: 6px; background: var(--bg-elevated); color: var(--text-secondary); font-size: 11px; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 260px; overflow: auto; }
 
   .header-meta { display: flex; align-items: center; gap: 20px; font-size: 12px; color: var(--text-muted); font-family: var(--mono); }
   .header-meta code { color: var(--text-secondary); background: var(--bg-elevated); padding: 2px 8px; border-radius: 4px; font-size: 11px; }
@@ -196,16 +200,12 @@
   <div class="header">
     <div class="header-left">
       <div class="logo"><span>&rarr;</span> <%= h(project_name) %><span>/</span>test report</div>
-      <% if all_passing? -%>
-      <span class="badge badge-pass">all passing</span>
-      <% else -%>
-      <span class="badge badge-fail">failures detected</span>
-      <% end -%>
+      <span class="badge <%= h(test_run_badge[0]) %>"><%= h(test_run_badge[1]) %></span>
     </div>
     <div class="header-meta">
       <span><%= timestamp %></span>
       <span>branch <code><%= h(branch) %></code></span>
-      <span>sha <code><%= h(sha) %></code></span>
+      <span>sha <code><%= h(short_sha) %></code></span>
       <% if markdown_content -%>
       <button id="dl-md" class="dl-btn" title="Download report.md">
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
@@ -214,6 +214,20 @@
       <% end -%>
     </div>
   </div>
+
+  <% if test_run[:status] == :errored -%>
+  <!-- TEST RUN DID NOT FINISH, OR FAILED AFTER IT DID -->
+  <div class="run-alert" id="run-alert">
+    <% if test_run[:finished] -%>
+    <strong>The test process exited with an error.</strong> <%= h(test_run[:detail]) %>.
+    <% else -%>
+    <strong>The test run did not finish.</strong> <%= h(test_run[:detail]) %>. Results below are incomplete.
+    <% end -%>
+    <% (test_run[:messages] || []).each do |message| -%>
+    <pre><%= h(message) %></pre>
+    <% end -%>
+  </div>
+  <% end -%>
 
   <!-- SUMMARY CARDS -->
   <%= render_partial("summary_cards") %>
@@ -239,7 +253,7 @@
     <div class="tab" data-tab="factories">Factory Health</div>
     <div class="tab" data-tab="insights">Insights</div>
     <% if parallel_info -%>
-    <div class="tab" data-tab="parallel">Parallel <span style="font-family: var(--mono); font-size: 11px; background: var(--accent-glow); color: var(--accent); padding: 1px 6px; border-radius: 4px; margin-left: 4px;"><%= parallel_info["node_count"] %></span></div>
+    <div class="tab" data-tab="parallel">Parallel <span style="font-family: var(--mono); font-size: 11px; background: var(--accent-glow); color: var(--accent); padding: 1px 6px; border-radius: 4px; margin-left: 4px;"><%= h(parallel_info["node_count"]) %></span></div>
     <% end -%>
   </div>
 
@@ -330,30 +344,32 @@ document.querySelectorAll('.tab').forEach(tab => {
   });
 });
 
-// Table sorting (skips detail rows)
+// Table sorting. A detail row (factory-detail, perf-test-detail, cov-file-detail,
+// ...) is not sorted: it travels with the row above it.
+const isDetailRow = tr => !!tr && /(^|\s)[\w-]+-detail(\s|$)/.test(tr.className);
 document.querySelectorAll('th[data-sort]').forEach(th => {
   th.addEventListener('click', function() {
     const table = this.closest('table');
     const tbody = table.querySelector('tbody');
-    // Only sort primary rows, not detail/expand rows
-    const rows = Array.from(tbody.querySelectorAll('tr:not(.cov-file-detail)'));
+    // Each row with its detail row, read before anything moves.
+    const rows = Array.from(tbody.children)
+      .filter(tr => !isDetailRow(tr))
+      .map(tr => ({ row: tr, detail: isDetailRow(tr.nextElementSibling) ? tr.nextElementSibling : null }));
     const idx = Array.from(this.parentNode.children).indexOf(this);
     const asc = !this.classList.contains('sorted-asc');
     this.parentNode.querySelectorAll('th').forEach(h => h.classList.remove('sorted', 'sorted-asc', 'sorted-desc'));
     this.classList.add('sorted', asc ? 'sorted-asc' : 'sorted-desc');
     rows.sort((a, b) => {
-      const aVal = a.children[idx]?.textContent.trim() || '';
-      const bVal = b.children[idx]?.textContent.trim() || '';
+      const aVal = a.row.children[idx]?.textContent.trim() || '';
+      const bVal = b.row.children[idx]?.textContent.trim() || '';
       const aNum = parseFloat(aVal.replace(/[^0-9.\-]/g, ''));
       const bNum = parseFloat(bVal.replace(/[^0-9.\-]/g, ''));
       if (!isNaN(aNum) && !isNaN(bNum)) return asc ? aNum - bNum : bNum - aNum;
       return asc ? aVal.localeCompare(bVal) : bVal.localeCompare(aVal);
     });
-    // Re-append each row followed by its detail row
-    rows.forEach(row => {
+    rows.forEach(({ row, detail }) => {
       tbody.appendChild(row);
-      const detail = row.nextElementSibling;
-      if (detail?.classList.contains('cov-file-detail')) tbody.appendChild(detail);
+      if (detail) tbody.appendChild(detail);
     });
   });
 });
@@ -447,7 +463,7 @@ if (hideFullCov) {
       h += '<div class="'+cls+'">';
       var ln = i+1;
       if (covConfig.github_url) {
-        h += '<a href="'+escHtml(covConfig.github_url)+'/blob/'+escHtml(covConfig.sha)+'/'+escHtml(path)+'#L'+ln+'" target="_blank" rel="noopener" class="cov-line-num">'+ln+'</a>';
+        h += '<a href="'+escHtml(covConfig.github_url)+'/blob/'+escHtml(encodeURIComponent(covConfig.sha))+'/'+escHtml(path.split('/').map(encodeURIComponent).join('/'))+'#L'+ln+'" target="_blank" rel="noopener" class="cov-line-num">'+ln+'</a>';
       } else {
         h += '<div class="cov-line-num">'+ln+'</div>';
       }
@@ -534,7 +550,10 @@ if (dlBtn) {
   dlBtn.addEventListener('click', function() {
     const md = document.getElementById('report-md');
     if (!md) return;
-    const blob = new Blob([md.textContent], { type: 'text/markdown' });
+    // The generator put a backslash after the "<" of anything that could end
+    // this element early ("</script", "<!--"); take exactly that one away again.
+    const text = md.textContent.replace(/<\\(\\*(?:\/script|!--))/gi, '<$1');
+    const blob = new Blob([text], { type: 'text/markdown' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;

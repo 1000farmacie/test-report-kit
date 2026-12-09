@@ -201,6 +201,16 @@ RSpec.describe TestReportKit::Generator do
       expect(html).to include("application/json")
     end
 
+    # Plain `json` (the standalone command: no ActiveSupport) writes a Struct as
+    # its #inspect string, and Struct#to_h does not reach the files inside.
+    it "embeds the changed files as objects, not as inspected structs", :aggregate_failures do
+      data = JSON.parse(generator.send(:json_data))
+
+      expect(data.dig("diff_coverage", "files")).to all(be_a(Hash))
+      expect(data.dig("diff_coverage", "files", 0, "path")).to eq(diff_coverage.files.first.path)
+      expect(generator.send(:json_data)).not_to include("#<struct")
+    end
+
     it "includes inline CSS" do
       expect(html).to include("--bg-deep: #0b0e14")
       expect(html).to include("JetBrains Mono")
@@ -343,8 +353,10 @@ RSpec.describe TestReportKit::Generator do
 
       aggregate_failures do
         expect(link_line).to include("escHtml(covConfig.github_url)")
-        expect(link_line).to include("escHtml(covConfig.sha)")
-        expect(link_line).to include("escHtml(path)")
+        # Encoded for the URL first (a "#" in a file name must not start the
+        # fragment), then escaped for the attribute.
+        expect(link_line).to include("escHtml(encodeURIComponent(covConfig.sha))")
+        expect(link_line).to include("escHtml(path.split('/').map(encodeURIComponent).join('/'))")
         expect(link_line).not_to match(/\+\s*covConfig\.sha\s*\+/)
         expect(link_line).not_to match(/\+\s*path\s*\+/)
       end
@@ -796,6 +808,14 @@ RSpec.describe TestReportKit::Generator do
       expect(generator.send(:format_duration_val, 150)).to eq("2m 30s")
     end
 
+    it "carries into the next unit instead of printing 60s or 1000ms", :aggregate_failures do
+      expect(generator.send(:format_duration_val, 119.6)).to eq("2m 0s")
+      expect(generator.send(:format_duration_val, 3599.7)).to eq("60m 0s")
+      expect(generator.send(:format_duration_val, 59.96)).to eq("1m 0s")
+      expect(generator.send(:format_duration_val, 59.94)).to eq("59.9s")
+      expect(generator.send(:format_duration_val, 0.9996)).to eq("1.0s")
+    end
+
     it "shows a dash for a value that is not a duration instead of raising", :aggregate_failures do
       expect(generator.send(:format_duration_val, nil)).to eq("—")
       expect(generator.send(:format_duration_val, Float::NAN)).to eq("—")
@@ -891,6 +911,9 @@ RSpec.describe TestReportKit::Generator do
 
         expect(generator.send(:blob_url, "app/models/order.rb", line: 7))
           .to eq("https://github.com/acme/widgets/blob/#{full}/app/models/order.rb#L7")
+        # A "#" in a file name must not become the fragment.
+        expect(generator.send(:blob_url, "./app/models/report#summary 2.rb", line: 7))
+          .to eq("https://github.com/acme/widgets/blob/#{full}/app/models/report%23summary%202.rb#L7")
         expect(generator.send(:gh_link, "app/models/order.rb"))
           .to include(%(href="https://github.com/acme/widgets/blob/#{full}/app/models/order.rb"))
         expect(JSON.parse(generator.send(:coverage_config_json)))
@@ -1191,7 +1214,7 @@ RSpec.describe TestReportKit::Generator do
 
             expect(html).to be_valid_encoding
             expect(html).to include("app/models/caf\uFFFD.rb")
-            expect(html).to include("https://github.com/acme/widgets/blob/deadbee/app/models/caf\uFFFD.rb")
+            expect(html).to include("https://github.com/acme/widgets/blob/deadbee/app/models/caf%EF%BF%BD.rb")
           end
         end
       end
@@ -1273,4 +1296,36 @@ RSpec.describe TestReportKit::Generator do
       expect(generator.send(:build_file_line_data, "app/models/città.rb").map { |line| line[:executed] }).to eq([1, 0, nil])
     end
   end
+  describe "the churn look-back window" do
+    it "is the one the churn counts were taken over, not a fixed 90 days", :aggregate_failures do
+      git_churn_data["days"] = 30
+
+      html = File.read(generator.generate, encoding: "UTF-8")
+
+      expect(html).to include("Churn (30d)")
+      expect(html).not_to include("Churn (90d)")
+      expect(html).not_to include("in 90 days")
+    end
+
+    it "falls back to the configured window when the data does not say" do
+      git_churn_data.delete("days")
+      config.churn_days = 14
+
+      expect(File.read(generator.generate, encoding: "UTF-8")).to include("Churn (14d)")
+    end
+  end
+
+  # Sorting used to know one kind of detail row (the coverage viewer's). The
+  # hidden detail rows of the other tables were sorted in as data and lost
+  # their place under the row that opens them.
+  describe "sorting a table with expandable rows" do
+    it "moves every kind of detail row with the row above it", :aggregate_failures do
+      html = File.read(generator.generate, encoding: "UTF-8")
+
+      expect(html).to include("const isDetailRow = tr =>")
+      expect(html).to include("detail: isDetailRow(tr.nextElementSibling) ? tr.nextElementSibling : null")
+      expect(html).not_to include("tbody.querySelectorAll('tr:not(.cov-file-detail)'));")
+    end
+  end
+
 end

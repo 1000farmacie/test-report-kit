@@ -174,6 +174,46 @@ RSpec.describe TestReportKit::Runner do
     end
   end
 
+  # `RSpec.describe "Orders (admin)"`: the description has parentheses of its own,
+  # before the ones test-prof puts around the location.
+  describe "a suite whose description contains parentheses" do
+    let(:runner) { described_class.new(config, mode: :generate) }
+    let(:location) { "./spec/requests/orders_spec.rb:3" }
+
+    def parsed(parser, input_name, output_name, text)
+      FileUtils.mkdir_p(config.output_dir)
+      text_path = File.join(config.output_dir, input_name)
+      File.write(text_path, text, encoding: "UTF-8")
+      capture_io { runner.send(parser, text_path) }
+      read_json(File.join(config.output_dir, output_name))["suites"].map { |suite| suite.slice("description", "location") }
+    end
+
+    it "is kept by all three parsers", :aggregate_failures do
+      expected = [{ "description" => "Orders (admin)", "location" => location }]
+
+      expect(parsed(:parse_event_prof_text, "event_prof_output.txt", "event_prof.json", <<~TEXT)).to eq(expected)
+        EventProf results for factory.create
+
+        Total time: 00:10.744 of 00:21.617 (49.71%)
+        Total events: 861
+
+        Orders (admin) (#{location}) - 00:05.319 (495 / 55) of 00:09.946 (53.49%)
+      TEXT
+      expect(parsed(:parse_rspec_dissect_text, "rspec_dissect_output.txt", "rspec_dissect.json", <<~TEXT)).to eq(expected)
+        Total time: 00:03.000
+
+        Orders (admin) (#{location}) \u2013 00:02.500 of 00:03.000 / 5 (before: 00:02.000, before let: 00:01.000, lazy let: 00:00.500)
+      TEXT
+      expect(parsed(:parse_rspec_dissect_text, "rspec_dissect_output.txt", "rspec_dissect.json", <<~TEXT)).to eq(expected)
+        Total time: 00:19.899
+
+        Top 5 slowest suites (by `let` time):
+
+        Orders (admin) (#{location}) - 00:09.380 of 00:09.640 (55)
+      TEXT
+    end
+  end
+
   describe "parse_rspec_dissect_text" do
     let(:runner) { described_class.new(config, mode: :generate) }
 
@@ -507,7 +547,9 @@ RSpec.describe TestReportKit::Runner do
     # against a stand-in that has one SimpleCov generation's method names and
     # records the calls it receives.
     context "when it is loaded" do
-      let(:expected_filters) { %w[/spec/ /config/ /db/ /vendor/] }
+      let(:skipped_directories) { %r{\A/?(?:spec|config|db|vendor)/} }
+      # A Regexp reaches the stand-in's JSON as its #to_s.
+      let(:expected_filters) { [skipped_directories.to_s] }
       let(:expected_groups) do
         [%w[Models app/models], %w[Controllers app/controllers], %w[Services app/services],
          %w[Jobs app/jobs], %w[Mailers app/mailers], %w[Serializers app/serializers]]
@@ -585,6 +627,20 @@ RSpec.describe TestReportKit::Runner do
         expect(calls.select { |name, *| name == "group" }).to eq(expected_groups.map { |group| ["group", *group] })
       end
 
+      # SimpleCov matches a Regexp filter against the path below the project root:
+      # "/spec/a.rb" in 0.x, "spec/a.rb" in 1.x.
+      it "skips the top-level spec, config, db and vendor directories and nothing below app/ or lib/", :aggregate_failures do
+        calls, = load_generated_init(simplecov_with_renamed_methods)
+        filter = Regexp.new(calls.find { |name, *| name == "skip" }.last)
+
+        %w[/spec/models/a_spec.rb spec/models/a_spec.rb /config/routes.rb db/schema.rb /vendor/bundle/gems/x/lib/x.rb].each do |path|
+          expect(path).to match(filter)
+        end
+        %w[/app/vendor/payout.rb app/services/db/import.rb lib/foo/config/loader.rb /app/models/spec/sheet.rb /lib/specification.rb].each do |path|
+          expect(path).not_to match(filter)
+        end
+      end
+
       it "uses add_filter / add_group on a SimpleCov that only has those (0.x)", :aggregate_failures do
         calls, = load_generated_init(simplecov_with_old_names_only)
 
@@ -606,6 +662,8 @@ RSpec.describe TestReportKit::Runner do
   describe "rspec_invocation" do
     let(:runner) { described_class.new(config, mode: :coverage) }
     let(:results_path) { File.join(config.output_dir, "rspec_results.json") }
+    # The only `--require` RSpec gets from the runner: the example counter.
+    let(:count_probe) { ["--require", described_class::EXAMPLE_COUNT_PROBE] }
 
     around do |example|
       saved_specs = ENV.delete("TEST_REPORT_SPECS")
@@ -628,9 +686,9 @@ RSpec.describe TestReportKit::Runner do
         expect(argv[3]).to eq("-e")
         expect(argv[4]).to include("require ARGV.shift").and include('Gem.bin_path("rspec-core", "rspec")')
         expect(argv.drop(5)).to eq(
-          ["--", File.expand_path(init_path), "--format", "json", "--out", results_path, "spec/models", "spec/jobs"]
+          ["--", File.expand_path(init_path), "--format", "json", "--out", results_path, *count_probe, "spec/models", "spec/jobs"]
         )
-        expect(argv).not_to include("--require")
+        expect(argv.each_cons(2).select { |flag, _file| flag == "--require" }).to eq([count_probe])
         expect(env).to include("TEST_REPORT_KIT_SIMPLECOV" => "1")
       end
 
@@ -649,8 +707,15 @@ RSpec.describe TestReportKit::Runner do
       it "uses plain `bundle exec rspec` when coverage is not being collected" do
         env, argv = runner.send(:rspec_invocation, profiling: true, coverage: false)
 
-        expect(argv).to eq(["bundle", "exec", "rspec", "--format", "json", "--out", results_path])
+        expect(argv).to eq(["bundle", "exec", "rspec", "--format", "json", "--out", results_path, *count_probe])
         expect(env).not_to have_key("TEST_REPORT_KIT_SIMPLECOV")
+      end
+
+      it "tells the child where to leave the number of examples it is about to run", :aggregate_failures do
+        env, _argv = runner.send(:rspec_invocation, profiling: false, coverage: true)
+
+        expect(env["TEST_REPORT_KIT_EXAMPLE_COUNT_FILE"]).to eq(File.expand_path(File.join(config.output_dir, "rspec_expected_examples.txt")))
+        expect(File).to exist(described_class::EXAMPLE_COUNT_PROBE)
       end
     end
 
@@ -663,7 +728,7 @@ RSpec.describe TestReportKit::Runner do
       it "keeps plain `bundle exec rspec` and does not claim to drive SimpleCov", :aggregate_failures do
         env, argv = runner.send(:rspec_invocation, profiling: false, coverage: true)
 
-        expect(argv).to eq(["bundle", "exec", "rspec", "--format", "json", "--out", results_path])
+        expect(argv).to eq(["bundle", "exec", "rspec", "--format", "json", "--out", results_path, *count_probe])
         expect(env).not_to have_key("TEST_REPORT_KIT_SIMPLECOV")
       end
     end
@@ -754,6 +819,12 @@ RSpec.describe TestReportKit::Runner do
         log = File.read(log_path, encoding: "UTF-8")
         expect(log).to include("marker-from-first-spec").and include("marker-on-stderr")
         expect(stdout).to include(log)
+      end
+
+      it "counts the examples on this launch path too" do
+        capture_io { runner.send(:run_rspec, profiling: false, coverage: true) }
+
+        expect(resource_usage).to include("rspec_exit_code" => 0, "rspec_expected_examples" => 2)
       end
 
       it "still honours TEST_REPORT_SPECS" do
@@ -859,7 +930,8 @@ RSpec.describe TestReportKit::Runner do
         capture_io { runner.send(:run_rspec, profiling: false, coverage: true) }
         title = File.read(File.join(tmpdir, "process_title.log"), encoding: "UTF-8").scrub
 
-        expect(title).to match(%r{/rspec --format json --out #{Regexp.escape(results_path)} spec/title_spec\.rb\z})
+        probe = Regexp.escape(described_class::EXAMPLE_COUNT_PROBE)
+        expect(title).to match(%r{/rspec --format json --out #{Regexp.escape(results_path)} --require #{probe} spec/title_spec\.rb\z})
       end
     end
 
@@ -925,6 +997,84 @@ RSpec.describe TestReportKit::Runner do
         expect(File.read(File.join(config.output_dir, "report.md"), encoding: "UTF-8"))
           .to include("**Test run did not finish** — `RSpec was killed by SIGKILL before it finished (exit code 137)`")
           .and include("| Tests | no results |")
+      end
+    end
+
+    # RSpec's results list the examples that started. Only the number it set out
+    # to run tells a short suite from one that was cut short.
+    context "counting the examples RSpec sets out to run" do
+      let(:runner) { described_class.new(config, mode: :profile) }
+      let!(:html_generator) { stub_html_generator }
+      let(:report) { File.read(File.join(config.output_dir, "report.md"), encoding: "UTF-8") }
+      let(:summary) { read_json(File.join(config.output_dir, "summary.json")) }
+
+      before do
+        write_project_file("spec/rails_helper.rb", "")
+        write_project_file("spec/a_spec.rb", "RSpec.describe('a') { it('passes') {} }\n")
+        write_project_file("spec/b_spec.rb", "RSpec.describe('b') { it('passes') {}; it('passes again') {} }\n")
+      end
+
+      it "records the number and leaves the console output alone", :aggregate_failures do
+        exit_code, = capture_io { runner.run! }
+
+        expect(exit_code).to eq(0)
+        expect(resource_usage).to include("rspec_exit_code" => 0, "rspec_expected_examples" => 3)
+        expect(summary).to include("test_run_status" => "passed", "total_examples" => 3)
+        expect(File).not_to exist(File.join(config.output_dir, "rspec_expected_examples.txt"))
+        # No formatter of RSpec's own was switched on by asking for the reporter early.
+        expect(File.read(log_path, encoding: "UTF-8")).not_to match(/examples?, 0 failures|^\.+$/)
+      end
+
+      it "fails a run that an `exit 0` in a before(:all) hook cut short", :aggregate_failures do
+        write_project_file("spec/b_spec.rb", "RSpec.describe('b') { before(:all) { exit 0 }; it('never runs') {}; it('neither') {} }\n")
+
+        exit_code, _stdout, stderr = capture_io { runner.run! }
+
+        expect(resource_usage).to include("rspec_exit_code" => 0, "rspec_expected_examples" => 3)
+        expect(exit_code).to eq(1)
+        expect(stderr).to include("RSpec exited with code 0 but the test run is not complete")
+        expect(summary).to include("test_run_status" => "errored", "total_examples" => 1)
+        expect(report).to include("**Test run did not finish** — `RSpec stopped after 1 of 3 examples without reporting a failure")
+      end
+
+      it "still has the number when a before(:suite) hook exits", :aggregate_failures do
+        write_project_file("spec/rails_helper.rb", "RSpec.configure { |config| config.before(:suite) { exit 0 } }\n")
+
+        exit_code, = capture_io { runner.run! }
+
+        expect(exit_code).to eq(1)
+        expect(resource_usage).to include("rspec_exit_code" => 0, "rspec_expected_examples" => 3)
+        expect(report).to include("RSpec stopped after 0 of 3 examples")
+      end
+
+      # test-prof's SAMPLE narrows the run from a before(:suite) hook.
+      it "takes the number after the before(:suite) hooks, which may narrow the run", :aggregate_failures do
+        write_project_file("spec/rails_helper.rb", <<~RUBY)
+          RSpec.configure do |config|
+            config.before(:suite) do
+              RSpec.world.example_groups.each do |group|
+                RSpec.world.filtered_examples[group] = RSpec.world.filtered_examples[group].first(1)
+              end
+            end
+          end
+        RUBY
+
+        exit_code, = capture_io { runner.run! }
+
+        expect(exit_code).to eq(0)
+        expect(resource_usage).to include("rspec_expected_examples" => 2)
+        expect(summary).to include("test_run_status" => "passed", "total_examples" => 2)
+      end
+
+      it "leaves a run with a failure to `--fail-fast`, which stops early on purpose", :aggregate_failures do
+        write_project_file(".rspec", "--require rails_helper\n--fail-fast\n")
+        write_project_file("spec/a_spec.rb", "RSpec.describe('a') { it('fails') { raise 'no' } }\n")
+
+        exit_code, = capture_io { runner.run! }
+
+        expect(exit_code).to eq(1)
+        expect(resource_usage).to include("rspec_expected_examples" => 3)
+        expect(summary).to include("test_run_status" => "failed", "total_examples" => 1)
       end
     end
 
@@ -1145,7 +1295,8 @@ RSpec.describe TestReportKit::Runner do
       runner.send(:save_resource_usage, cpu_times, cpu_times, nil)
 
       usage = read_json(usage_path)
-      expect(usage.keys).to eq(%w[peak_memory_mb cpu_user_seconds cpu_system_seconds rspec_exit_code rspec_signal])
+      expect(usage.keys).to eq(%w[peak_memory_mb cpu_user_seconds cpu_system_seconds rspec_exit_code rspec_signal rspec_expected_examples])
+      expect(usage["rspec_expected_examples"]).to be_nil
       expect(usage["peak_memory_mb"]).to be_nil
     end
 
@@ -1374,6 +1525,32 @@ RSpec.describe TestReportKit::Runner do
 
       expect(exit_code).to eq(137)
       expect(stderr).to be_empty
+    end
+
+    # `exit` reached from inside an example: RSpec writes its summary and exits 0.
+    # The report says the run did not finish; a green CI step over it would not do.
+    it "fails a run that RSpec exited 0 from but that its own report calls incomplete", :aggregate_failures do
+      runner = described_class.new(config, mode: :profile)
+      results = { "summary" => { "example_count" => 2, "failure_count" => 0 },
+                  "examples" => [{ "status" => "passed" }, { "status" => "" }] }
+      allow(runner).to receive(:validate_dependencies)
+      allow(runner).to receive(:compute_git_churn)
+      allow(runner).to receive(:run_rspec) do
+        FileUtils.mkdir_p(config.output_dir)
+        File.write(File.join(config.output_dir, "rspec_results.json"), JSON.generate(results), encoding: "UTF-8")
+        0
+      end
+
+      exit_code, _stdout, stderr = capture_io { runner.run! }
+
+      expect(exit_code).to eq(1)
+      expect(stderr).to include("RSpec exited with code 0 but the test run is not complete (1 example did not complete")
+
+      results["examples"][1]["status"] = "passed"
+      exit_code, _stdout, stderr = capture_io { runner.run! }
+
+      expect(exit_code).to eq(0)
+      expect(stderr).not_to include("not complete")
     end
   end
 

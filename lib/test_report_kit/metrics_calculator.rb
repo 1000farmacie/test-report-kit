@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require_relative "text"
+require_relative "coverage_pct"
 
 module TestReportKit
   class MetricsCalculator
@@ -182,7 +183,7 @@ module TestReportKit
     end
 
     def percentage(part, whole)
-      (part.to_f / whole * 100).round(1)
+      CoveragePct.of(part, whole)
     end
 
     # ── Per-file coverage ──
@@ -270,7 +271,10 @@ module TestReportKit
         summary: summary,
         errors: summary ? summary["errors_outside_of_examples_count"].to_i : 0,
         failures: summary ? summary["failure_count"].to_i : 0,
+        examples: summary ? summary["example_count"].to_i : 0,
+        after_hook_errors: after_hook_error_count,
         unfinished: unfinished_example_count,
+        short_runs: short_runs,
         silent_nodes: node_names(@rspec.is_a?(Hash) ? @rspec["_nodes_without_results"] : nil),
         exit_code: @resource_usage["rspec_exit_code"].is_a?(Integer) ? @resource_usage["rspec_exit_code"] : nil,
         signal: @resource_usage["rspec_signal"].is_a?(String) && !@resource_usage["rspec_signal"].empty? ? utf8(@resource_usage["rspec_signal"]) : nil
@@ -280,8 +284,9 @@ module TestReportKit
       {
         status: status,
         detail: detail,
-        # false: the results are incomplete. true with :errored: every example
-        # has a result, and the process failed afterwards (an at_exit hook).
+        # false: the results are incomplete. true with :errored: the examples
+        # have their results, and the process failed around them (an after
+        # hook, an at_exit hook).
         finished: finished,
         errors_outside_count: facts[:errors],
         exit_code: facts[:exit_code],
@@ -301,22 +306,87 @@ module TestReportKit
         nodes = node_names(@resource_usage["rspec_killed_nodes"])
         [:errored, with_nodes("RSpec was killed by SIG#{facts[:signal]} before it finished (exit code #{exit_code || '?'})", nodes), false]
       elsif facts[:errors].positive?
-        [:errored, "#{count_of(facts[:errors], 'error')} occurred outside of examples", false]
+        # An after(:context) or after(:suite) hook runs once its examples are
+        # done: the error fails the run and takes no result away.
+        after_examples = facts[:after_hook_errors] >= facts[:errors] && facts[:unfinished].zero? && facts[:silent_nodes].empty?
+        where = after_examples ? "in an after hook, once the examples had run" : "outside of examples"
+        [:errored, "#{count_of(facts[:errors], 'error')} occurred #{where}", after_examples]
       elsif facts[:silent_nodes].any?
         [:errored, with_nodes("#{count_of(facts[:silent_nodes].size, 'node')} left no test results", facts[:silent_nodes]), false]
       elsif facts[:unfinished].positive?
         [:errored, "#{count_of(facts[:unfinished], 'example')} did not complete: the process exited inside an example", false]
       elsif facts[:summary].nil?
         failed_exit ? [:errored, "RSpec exited with code #{exit_code} and left no test results", false] : [:unknown, nil, false]
+      elsif facts[:short_runs].any?
+        [:errored, short_run_detail(facts[:short_runs], exit_code), false]
       elsif facts[:failures].positive?
         [:failed, nil, true]
       elsif failed_exit
         nodes = node_names(@resource_usage["rspec_failed_nodes"])
-        [:errored, with_nodes("RSpec exited with code #{exit_code} after every example ran without a failure " \
-                              "(an at_exit hook can do this: SimpleCov's minimum coverage, for one)", nodes), true]
+        if facts[:examples].zero?
+          [:errored, with_nodes("RSpec exited with code #{exit_code} without running an example", nodes), false]
+        elsif expected_examples_known?
+          # Every example it set out to run has a result: what failed came after.
+          [:errored, with_nodes("RSpec exited with code #{exit_code} after every example ran without a failure " \
+                                "(an at_exit hook can do this: SimpleCov's minimum coverage, for one)", nodes), true]
+        else
+          # Results written by an older version do not say how many examples
+          # RSpec meant to run: the wording does not promise that all of them did.
+          [:errored, with_nodes("RSpec exited with code #{exit_code} without reporting a failure " \
+                                "(an at_exit hook can do this: SimpleCov's minimum coverage, for one)", nodes), true]
+        end
       else
         [:passed, nil, true]
       end
+    end
+
+    # Runs that ended with fewer finished examples than they set out to run and
+    # without a failure of their own: [[node or nil, finished, expected], ...].
+    # An `exit` in a before(:context) or before(:suite) hook does this, and so
+    # does an interrupt; RSpec then writes a summary with 0 failures, and may
+    # exit 0. A run with a failure is left alone: `--fail-fast` stops early on
+    # purpose. The expected number comes from the runner (rspec_example_count.rb);
+    # without it nothing is claimed.
+    def short_runs
+      examples = @rspec.is_a?(Hash) && @rspec["examples"].is_a?(Array) ? @rspec["examples"].grep(Hash) : nil
+      return [] unless examples
+
+      by_node = @resource_usage["rspec_expected_examples_by_node"]
+      runs =
+        if by_node.is_a?(Hash)
+          grouped = examples.group_by { |example| example["_node"] }
+          by_node.map { |node, expected| [utf8(node.to_s), grouped[node] || [], expected] }
+        else
+          [[nil, examples, @resource_usage["rspec_expected_examples"]]]
+        end
+
+      runs.filter_map do |node, node_examples, expected|
+        next unless expected.is_a?(Integer)
+        next if node_examples.any? { |example| example["status"] == "failed" }
+
+        finished = node_examples.count { |example| FINAL_EXAMPLE_STATUSES.include?(example["status"]) }
+        [node, finished, expected] if finished < expected
+      end
+    end
+
+    def short_run_detail(runs, exit_code)
+      ended = exit_code && !exit_code.zero? ? "RSpec exited with code #{exit_code}" : "RSpec stopped"
+      why = "without reporting a failure: a hook that calls exit, or an interrupt, does this"
+      node, finished, expected = runs.first
+      return "#{ended} after #{finished} of #{count_of(expected, 'example')} #{why}" if runs.size == 1 && node.nil?
+
+      nodes = runs.map { |name, done, total| "#{name} (#{done} of #{count_of(total, 'example')})" }
+      with_nodes("#{count_of(runs.size, 'node')} stopped before running every example #{why}", nodes)
+    end
+
+    # Whether the runner recorded how many examples RSpec set out to run, for
+    # the run or for every node of a merge that reported an exit code.
+    def expected_examples_known?
+      by_node = @resource_usage["rspec_expected_examples_by_node"]
+      return @resource_usage["rspec_expected_examples"].is_a?(Integer) unless by_node.is_a?(Hash)
+
+      failed = node_names(@resource_usage["rspec_failed_nodes"])
+      failed.any? && failed.all? { |node| by_node[node].is_a?(Integer) }
     end
 
     # RSpec gives an example one of three final statuses. One without any is an
@@ -330,6 +400,16 @@ module TestReportKit
       return 0 unless examples.is_a?(Array)
 
       examples.count { |example| example.is_a?(Hash) && !FINAL_EXAMPLE_STATUSES.include?(example["status"]) }
+    end
+
+    # How many of RSpec's errors outside of examples came from an
+    # after(:context) or after(:suite) hook, going by how RSpec words them.
+    AFTER_HOOK_ERROR_RE = /An error occurred in an? `after\(:(?:context|all|suite)\)` hook/
+    private_constant :AFTER_HOOK_ERROR_RE
+
+    def after_hook_error_count
+      messages = @rspec.is_a?(Hash) ? Array(@rspec["messages"]).grep(String) : []
+      messages.count { |message| utf8(message).match?(AFTER_HOOK_ERROR_RE) }
     end
 
     def node_names(value)
@@ -382,6 +462,12 @@ module TestReportKit
         .map { |e| map_test(e) }
     end
 
+    # With `--force-color` RSpec colours the diff inside a failure message, and
+    # the escape codes would be printed as they are in the dashboard and report.md.
+    def without_ansi(text)
+      text.is_a?(String) ? utf8(text).gsub(ANSI_ESCAPE_RE, "") : text
+    end
+
     def map_test(e)
       exc = e["exception"]
       {
@@ -390,7 +476,7 @@ module TestReportKit
         duration: (e["run_time"] || 0).round(2),
         status: e["status"],
         slow: (e["run_time"] || 0) >= @config.slow_test_threshold,
-        exception: exc ? { class: exc["class"], message: exc["message"], backtrace: (exc["backtrace"] || [])[0..7] } : nil
+        exception: exc ? { class: exc["class"], message: without_ansi(exc["message"]), backtrace: (exc["backtrace"] || [])[0..7] } : nil
       }
     end
 

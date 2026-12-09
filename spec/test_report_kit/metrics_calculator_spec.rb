@@ -203,6 +203,21 @@ RSpec.describe TestReportKit::MetricsCalculator do
     end
   end
 
+  describe "a failure message with colour codes (--force-color)" do
+    it "keeps the text and drops the escape sequences" do
+      rspec = { "summary" => { "example_count" => 1, "failure_count" => 1 },
+                "examples" => [{ "full_description" => "a", "file_path" => "./spec/a_spec.rb", "line_number" => 1, "status" => "failed",
+                                 "run_time" => 0.1, "exception" => { "class" => "E", "message" => "\e[0m\e[34m@@ -1,2 +1,2 @@\e[0m\n\e[31m-vat: 3\e[0m" } }] }
+
+      failed = described_class.new(
+        simplecov_data: nil, rspec_data: rspec, factory_prof_data: nil, event_prof_data: nil,
+        rspec_dissect_data: nil, git_churn_data: nil, diff_coverage: nil, config: config
+      ).call[:failed_tests]
+
+      expect(failed.first[:exception][:message]).to eq("@@ -1,2 +1,2 @@\n-vat: 3")
+    end
+  end
+
   describe "test_run" do
     def test_run(rspec: { "summary" => { "example_count" => 3, "failure_count" => 0 } }, usage: nil)
       described_class.new(
@@ -260,9 +275,99 @@ RSpec.describe TestReportKit::MetricsCalculator do
       run = test_run(usage: { "rspec_exit_code" => 2 })
 
       expect(run).to include(status: :errored, finished: true)
-      expect(run[:detail]).to start_with("RSpec exited with code 2 after every example ran without a failure")
+      expect(run[:detail]).to start_with("RSpec exited with code 2 without reporting a failure")
       expect(test_run(rspec: nil, usage: { "rspec_exit_code" => 1 })).to include(finished: false)
       expect(test_run).to include(status: :passed, finished: true)
+    end
+
+    # `abort` in a before(:suite) hook: a summary, no failure, exit 1, and not one
+    # example. "Every example ran" would be the opposite of what happened.
+    it "is errored and not finished when RSpec exited non-zero without running an example", :aggregate_failures do
+      rspec = { "summary" => { "example_count" => 0, "failure_count" => 0 } }
+
+      expect(test_run(rspec: rspec, usage: { "rspec_exit_code" => 1 }))
+        .to include(status: :errored, finished: false, detail: "RSpec exited with code 1 without running an example")
+      expect(test_run(rspec: rspec, usage: { "rspec_exit_code" => 0 })).to include(status: :passed)
+      # The wording for a run with results promises nothing about the ones that may be missing.
+      expect(test_run(usage: { "rspec_exit_code" => 1 })[:detail]).not_to include("every example")
+    end
+
+    # `exit 0` in a before(:all) hook: RSpec writes a summary with 0 failures and
+    # exits 0. Only the number of examples it set out to run gives it away.
+    context "when the runner recorded how many examples RSpec set out to run" do
+      let(:passed) { { "status" => "passed" } }
+      let(:rspec) { { "summary" => { "example_count" => 2, "failure_count" => 0 }, "examples" => [passed, passed] } }
+
+      it "is passed when every one of them has a result", :aggregate_failures do
+        expect(test_run(rspec: rspec, usage: { "rspec_exit_code" => 0, "rspec_expected_examples" => 2 }))
+          .to include(status: :passed, finished: true)
+        # More results than expected is nothing to raise an alarm about.
+        expect(test_run(rspec: rspec, usage: { "rspec_exit_code" => 0, "rspec_expected_examples" => 1 })).to include(status: :passed)
+        expect(test_run(rspec: rspec, usage: { "rspec_exit_code" => 0, "rspec_expected_examples" => "5" })).to include(status: :passed)
+      end
+
+      it "is errored and not finished when fewer ran and none failed", :aggregate_failures do
+        expect(test_run(rspec: rspec, usage: { "rspec_exit_code" => 0, "rspec_expected_examples" => 5 })).to include(
+          status: :errored, finished: false,
+          detail: "RSpec stopped after 2 of 5 examples without reporting a failure: a hook that calls exit, or an interrupt, does this"
+        )
+        expect(test_run(rspec: rspec, usage: { "rspec_exit_code" => 1, "rspec_expected_examples" => 5 })[:detail])
+          .to start_with("RSpec exited with code 1 after 2 of 5 examples without reporting a failure")
+      end
+
+      # `--fail-fast` stops at the first failure on purpose.
+      it "is failed, not errored, when the run that stopped early has a failure" do
+        rspec["examples"] << { "status" => "failed" }
+        rspec["summary"].merge!("example_count" => 3, "failure_count" => 1)
+
+        expect(test_run(rspec: rspec, usage: { "rspec_exit_code" => 1, "rspec_expected_examples" => 9 }))
+          .to include(status: :failed, finished: true)
+      end
+
+      it "can say that every example ran when RSpec then exits non-zero", :aggregate_failures do
+        run = test_run(rspec: rspec, usage: { "rspec_exit_code" => 2, "rspec_expected_examples" => 2 })
+
+        expect(run).to include(status: :errored, finished: true)
+        expect(run[:detail]).to start_with("RSpec exited with code 2 after every example ran without a failure")
+      end
+
+      it "names the nodes of a merge that stopped early, even next to a node with a failure", :aggregate_failures do
+        merged = {
+          "summary" => { "example_count" => 4, "failure_count" => 1 },
+          "examples" => [passed.merge("_node" => "node-0"), { "status" => "failed", "_node" => "node-0" },
+                         passed.merge("_node" => "node-1"), passed.merge("_node" => "node-2")]
+        }
+        usage = { "rspec_exit_code" => 1, "rspec_failed_nodes" => ["node-0"],
+                  "rspec_expected_examples_by_node" => { "node-0" => 6, "node-1" => 3, "node-2" => 1, "node-3" => 4 } }
+
+        expect(test_run(rspec: merged, usage: usage)).to include(
+          status: :errored, finished: false,
+          detail: "2 nodes stopped before running every example without reporting a failure: " \
+                  "a hook that calls exit, or an interrupt, does this — nodes: node-1 (1 of 3 examples), node-3 (0 of 4 examples)"
+        )
+        usage["rspec_expected_examples_by_node"] = { "node-0" => 6, "node-1" => 1, "node-2" => 1 }
+        expect(test_run(rspec: merged, usage: usage)).to include(status: :failed)
+      end
+    end
+
+    # An after(:context) or after(:suite) hook raises once its examples are done.
+    it "is errored but finished when the only errors are in after hooks", :aggregate_failures do
+      after_all = "\nAn error occurred in an `after(:context)` hook.\nFailure/Error: raise \"cleanup failed\""
+      after_suite = "[node-2] An error occurred in an `after(:suite)` hook.\nRuntimeError: boom"
+      summary = { "example_count" => 3, "failure_count" => 0, "errors_outside_of_examples_count" => 2 }
+
+      run = test_run(rspec: { "summary" => summary, "messages" => ["Run options: include {a: 1}", after_all, after_suite] },
+                     usage: { "rspec_exit_code" => 1 })
+
+      expect(run).to include(status: :errored, finished: true,
+                             detail: "2 errors occurred in an after hook, once the examples had run")
+      expect(run[:messages].size).to eq(2)
+      # One error that is not from an after hook, and the results may be short.
+      loading = "An error occurred while loading ./spec/a_spec.rb."
+      expect(test_run(rspec: { "summary" => summary, "messages" => [after_all, loading] }, usage: { "rspec_exit_code" => 1 }))
+        .to include(status: :errored, finished: false, detail: "2 errors occurred outside of examples")
+      expect(test_run(rspec: { "summary" => summary, "messages" => [after_all, after_suite], "_nodes_without_results" => ["node-3"] }))
+        .to include(finished: false)
     end
 
     # `exit` reached from an example: RSpec writes its summary and exits 0, the

@@ -344,30 +344,32 @@ document.querySelectorAll('.tab').forEach(tab => {
   });
 });
 
-// Table sorting (skips detail rows)
+// Table sorting. A detail row (factory-detail, perf-test-detail, cov-file-detail,
+// ...) is not sorted: it travels with the row above it.
+const isDetailRow = tr => !!tr && /(^|\s)[\w-]+-detail(\s|$)/.test(tr.className);
 document.querySelectorAll('th[data-sort]').forEach(th => {
   th.addEventListener('click', function() {
     const table = this.closest('table');
     const tbody = table.querySelector('tbody');
-    // Only sort primary rows, not detail/expand rows
-    const rows = Array.from(tbody.querySelectorAll('tr:not(.cov-file-detail)'));
+    // Each row with its detail row, read before anything moves.
+    const rows = Array.from(tbody.children)
+      .filter(tr => !isDetailRow(tr))
+      .map(tr => ({ row: tr, detail: isDetailRow(tr.nextElementSibling) ? tr.nextElementSibling : null }));
     const idx = Array.from(this.parentNode.children).indexOf(this);
     const asc = !this.classList.contains('sorted-asc');
     this.parentNode.querySelectorAll('th').forEach(h => h.classList.remove('sorted', 'sorted-asc', 'sorted-desc'));
     this.classList.add('sorted', asc ? 'sorted-asc' : 'sorted-desc');
     rows.sort((a, b) => {
-      const aVal = a.children[idx]?.textContent.trim() || '';
-      const bVal = b.children[idx]?.textContent.trim() || '';
+      const aVal = a.row.children[idx]?.textContent.trim() || '';
+      const bVal = b.row.children[idx]?.textContent.trim() || '';
       const aNum = parseFloat(aVal.replace(/[^0-9.\-]/g, ''));
       const bNum = parseFloat(bVal.replace(/[^0-9.\-]/g, ''));
       if (!isNaN(aNum) && !isNaN(bNum)) return asc ? aNum - bNum : bNum - aNum;
       return asc ? aVal.localeCompare(bVal) : bVal.localeCompare(aVal);
     });
-    // Re-append each row followed by its detail row
-    rows.forEach(row => {
+    rows.forEach(({ row, detail }) => {
       tbody.appendChild(row);
-      const detail = row.nextElementSibling;
-      if (detail?.classList.contains('cov-file-detail')) tbody.appendChild(detail);
+      if (detail) tbody.appendChild(detail);
     });
   });
 });
@@ -461,7 +463,7 @@ if (hideFullCov) {
       h += '<div class="'+cls+'">';
       var ln = i+1;
       if (covConfig.github_url) {
-        h += '<a href="'+escHtml(covConfig.github_url)+'/blob/'+escHtml(covConfig.sha)+'/'+escHtml(path)+'#L'+ln+'" target="_blank" rel="noopener" class="cov-line-num">'+ln+'</a>';
+        h += '<a href="'+escHtml(covConfig.github_url)+'/blob/'+escHtml(encodeURIComponent(covConfig.sha))+'/'+escHtml(path.split('/').map(encodeURIComponent).join('/'))+'#L'+ln+'" target="_blank" rel="noopener" class="cov-line-num">'+ln+'</a>';
       } else {
         h += '<div class="cov-line-num">'+ln+'</div>';
       }

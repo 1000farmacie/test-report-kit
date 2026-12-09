@@ -157,16 +157,21 @@ module TestReportKit
       }
     end
 
-    # nil + nil = nil (not executable), anything else sums with nil as 0, so a line
-    # one shard saw as executable-but-unhit stays in the denominator. Walks the
-    # longer array: `zip` would silently drop the tail of the second one.
+    # SimpleCov's own rule (Combine::LinesCombiner): hits add up, and a line stays
+    # non-executable (nil) unless a side that calls it executable also ran it or
+    # both sides call it executable. The nil + 0 case is not a corner: SimpleCov
+    # 0.22 lists a file a shard never loaded with 0 on every line that is not
+    # blank or a comment, `end` and `else` included, while a shard that did load
+    # it has nil there. Counting those as missed turned every such `end` red.
+    # Walks the longer array: `zip` would silently drop the tail of the second one.
     def merge_lines(first, second)
       Array.new([first.size, second.size].max) do |index|
         first_hits = first[index]
         second_hits = second[index]
-        next nil if first_hits.nil? && second_hits.nil?
+        sum = first_hits.to_i + second_hits.to_i
+        next nil if sum.zero? && (first_hits.nil? || second_hits.nil?)
 
-        (first_hits || 0) + (second_hits || 0)
+        sum
       end
     end
 

@@ -18,5 +18,15 @@ module TestReportKit
       string = string.dup.force_encoding(Encoding::UTF_8) unless string.encoding == Encoding::UTF_8
       string.valid_encoding? ? string : string.scrub
     end
+
+    # `path` for use inside a URL: every segment percent-encoded, the slashes kept.
+    def url_path(path)
+      utf8(path).split("/", -1).map { |segment| url_segment(segment) }.join("/")
+    end
+
+    # Everything outside RFC 3986's unreserved set is encoded, byte by byte.
+    def url_segment(text)
+      utf8(text).gsub(/[^A-Za-z0-9._~-]/) { |char| char.bytes.map { |byte| format("%%%02X", byte) }.join }
+    end
   end
 end

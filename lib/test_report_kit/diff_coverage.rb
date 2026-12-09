@@ -3,6 +3,7 @@
 require "open3"
 require "set"
 require_relative "text"
+require_relative "coverage_pct"
 
 module TestReportKit
   # Computes coverage for lines changed in the current branch against a base ref
@@ -96,7 +97,7 @@ module TestReportKit
       total_executable  = file_results.sum { |f| f.covered_lines.size + f.uncovered_lines.size }
       total_covered     = file_results.sum { |f| f.covered_lines.size }
       total_uncovered   = file_results.sum { |f| f.uncovered_lines.size }
-      pct = total_executable > 0 ? (total_covered.to_f / total_executable * 100).round(1) : nil
+      pct = total_executable > 0 ? CoveragePct.of(total_covered, total_executable) : nil
 
       Result.new(
         base_branch: @config.diff_base_branch,
@@ -165,7 +166,7 @@ module TestReportKit
       end
 
       executable = covered.size + uncovered.size
-      pct = executable > 0 ? (covered.size.to_f / executable * 100).round(1) : nil
+      pct = executable > 0 ? CoveragePct.of(covered.size, executable) : nil
 
       FileCoverage.new(
         path: relative_path,

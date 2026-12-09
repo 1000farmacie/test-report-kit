@@ -115,6 +115,15 @@ RSpec.describe TestReportKit::DataLoader do
         File.write(File.join(tmpdir, "coverage/.resultset.json"), JSON.generate(resultset))
       end
 
+      # SimpleCov 0.22 lists a file a shard never loaded with 0 on every line that
+      # is not blank or a comment, `end` included; the shard that loaded it has nil
+      # there. SimpleCov's own combiner keeps such a line non-executable.
+      it "keeps a line non-executable when the only side calling it executable never ran it", :aggregate_failures do
+        write_resultset({ "lines" => [1, 3, nil, nil, 0] }, { "lines" => [0, 0, 0, nil, 0] })
+
+        expect(merged_file["lines"]).to eq([1, 3, nil, nil, 0])
+      end
+
       it "sums branch hit counts instead of keeping the last shard's" do
         write_resultset(first_shard_file, second_shard_file)
 

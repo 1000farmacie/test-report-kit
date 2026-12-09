@@ -47,8 +47,14 @@ module TestReportKit
       end
     end
 
-    def node_name(dir)
-      File.basename(dir).sub(/^test-results-/, "node-")
+    # The name of the node an artifact directory, or a file found in it, belongs
+    # to. One function for both: the nodes that reported are named from their
+    # files and the nodes expected from the directories given, and a difference
+    # between the two reads as a node that left no results. `<shard>/tmp/test_report`
+    # names the shard, so does `<shard>` and so does `<shard>/`.
+    def node_name(path)
+      shard = path.to_s.sub(%r{/+\z}, "").sub(%r{(?<=[^/])/+tmp/+test_report\z}, "")
+      File.basename(shard).sub(/^test-results-/, "node-")
     end
 
     # ── SimpleCov ──
@@ -91,7 +97,7 @@ module TestReportKit
         data = read_json(f)
         next unless data
 
-        node = node_name(File.dirname(f).sub(/\/tmp\/test_report$/, ""))
+        node = node_name(File.dirname(f))
         reporting_nodes << node
 
         hashes(data["examples"]).each do |e|
@@ -284,6 +290,8 @@ module TestReportKit
       peak_memory_values = []
       total_cpu_user = total_cpu_sys = 0.0
       @node_exits = {}
+      # node => how many examples it set out to run, for the nodes that say.
+      expected_examples = {}
 
       files.each do |f|
         data = read_json(f)
@@ -291,9 +299,11 @@ module TestReportKit
 
         exit_code = data["rspec_exit_code"]
         if exit_code.is_a?(Integer)
-          node = node_name(File.dirname(f).sub(/\/tmp\/test_report$/, ""))
+          node = node_name(File.dirname(f))
           @node_exits[node] = { "exit_code" => exit_code, "signal" => data["rspec_signal"].is_a?(String) ? data["rspec_signal"] : nil }
         end
+        expected = data["rspec_expected_examples"]
+        expected_examples[node_name(File.dirname(f))] = expected if expected.is_a?(Integer)
         peak_memory_values << data["peak_memory_mb"] if data["peak_memory_mb"].is_a?(Numeric)
         total_cpu_user += data["cpu_user_seconds"].to_f
         total_cpu_sys += data["cpu_system_seconds"].to_f
@@ -305,6 +315,7 @@ module TestReportKit
         "cpu_user_seconds" => total_cpu_user.round(1),
         "cpu_system_seconds" => total_cpu_sys.round(1)
       }.merge(merged_exit_status)
+      merged["rspec_expected_examples_by_node"] = expected_examples.sort.to_h unless expected_examples.empty?
       write_merged("resource_usage.json", merged)
     end
 
@@ -315,11 +326,18 @@ module TestReportKit
       return {} if @node_exits.empty?
 
       failed = @node_exits.reject { |_node, exit| exit["exit_code"].zero? }
+      killed = failed.select { |_node, exit| exit["signal"] }
+      # The signal and the exit code are read together ("killed by SIGKILL, exit
+      # code 137"), so they come from the same node: the first killed one by name.
+      # The nodes named with it are the ones that signal killed; a node another
+      # signal killed is still among the failed ones.
+      first_killed = killed.min_by { |node, _exit| node }&.last
+      same_signal = killed.select { |_node, exit| exit["signal"] == first_killed["signal"] } if first_killed
       {
-        "rspec_exit_code" => @node_exits.values.map { |exit| exit["exit_code"] }.max,
-        "rspec_signal" => failed.values.filter_map { |exit| exit["signal"] }.first,
+        "rspec_exit_code" => first_killed ? first_killed["exit_code"] : @node_exits.values.map { |exit| exit["exit_code"] }.max,
+        "rspec_signal" => first_killed && first_killed["signal"],
         "rspec_failed_nodes" => failed.keys.sort,
-        "rspec_killed_nodes" => failed.select { |_node, exit| exit["signal"] }.keys.sort
+        "rspec_killed_nodes" => (same_signal || {}).keys.sort
       }
     end
 
@@ -356,7 +374,10 @@ module TestReportKit
       end.sort_by { |n| n["node"] }
 
       durations = node_stats.map { |n| n["duration"] }
-      avg = durations.sum / durations.size if durations.any?
+      # The average the nodes are compared with counts the ones that ran: a node
+      # that ran nothing would pull it down and get every healthy node flagged.
+      ran = node_stats.reject { |n| n["examples"].zero? }.map { |n| n["duration"] }
+      avg = ran.sum / ran.size if ran.any?
       max_dur = durations.max || 0
       wall_clock = max_dur # parallel wall clock = slowest node
 

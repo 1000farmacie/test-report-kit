@@ -156,9 +156,13 @@ module TestReportKit
     def header_section
       # utf8: without project_name the name is the directory's, and Dir.pwd is
       # tagged ASCII-8BIT when no locale is set.
+      # Outside a git checkout with no CI variable set, neither is known: an empty
+      # code span is no code span, and the two of them would read as one.
+      commit = { "Branch" => one_line(branch), "SHA" => one_line(sha) }
+               .reject { |_label, value| value.empty? }
+               .map { |label, value| "#{label}: #{code_span(value)}" }
       "# Test Report: #{utf8(@config.resolved_project_name)}\n\n" \
-      "Generated: #{Time.now.iso8601}  \n" \
-      "Branch: #{code_span(one_line(branch))} | SHA: #{code_span(one_line(sha))}"
+      "Generated: #{Time.now.iso8601}#{"  \n#{commit.join(' | ')}" if commit.any?}"
     end
 
     def overall_section
@@ -277,7 +281,11 @@ module TestReportKit
         lines << "**#{utf8(t[:description])}**"
         exc = t[:exception]
         if exc
-          msg = shorten("#{utf8(exc[:class])}:\n#{utf8(exc[:message])}", FAILURE_MESSAGE_BYTES)
+          # Normalised here as the whole report is in #build, and before the fence
+          # is chosen: two backticks, a NUL and two more are four in a row once the
+          # NUL is gone, which would close a three-backtick fence.
+          msg = "#{utf8(exc[:class])}:\n#{utf8(exc[:message])}".gsub(/\r\n?/, "\n").delete("\u0000")
+          msg = shorten(msg, FAILURE_MESSAGE_BYTES)
           fence = fence_for(msg)
           lines << fence
           lines << msg
@@ -370,7 +378,10 @@ module TestReportKit
         f.uncovered_content.each do |entry|
           next if entry[:type] == :gap
           prefix = entry[:type] == :uncovered ? "- " : "  "
-          lines << "#{prefix}#{entry[:line]}: #{utf8(entry[:content])}"
+          # A control character in the source (a lone CR is enough) becomes a line
+          # break once the report is normalised, and the rest of the line would
+          # stand outside the "N: " prefix, free to close the fence.
+          lines << "#{prefix}#{entry[:line]}: #{utf8(entry[:content]).gsub(/[[:cntrl:]&&[^\t]]/, ' ')}"
         end
         lines << "```"
       end
@@ -417,14 +428,14 @@ module TestReportKit
       # The URL is pasted between the parentheses of a markdown link, and a file
       # name is as free as a branch name: a ")" in it would end the link and put
       # the rest of the name on the page as markdown. Hence the encoding.
-      url = "#{github_base}/blob/#{url_segment(sha)}/#{utf8(path).split('/').map { |segment| url_segment(segment) }.join('/')}"
+      url = "#{github_base}/blob/#{url_segment(sha)}/#{Text.url_path(path)}"
       line_number = line.to_s[/\A\d+\z/]
       line_number ? "#{url}#L#{line_number}" : url
     end
 
     # Percent-encodes everything but RFC 3986's unreserved characters.
     def url_segment(text)
-      utf8(text).gsub(/[^A-Za-z0-9._~-]/) { |char| char.bytes.map { |byte| format("%%%02X", byte) }.join }
+      Text.url_segment(text)
     end
 
     # Per-file anchor on the PR "Files changed" tab: `diff-` + SHA256(new path).

@@ -35,7 +35,8 @@ rake test_report:full   (or: bundle exec test_report_kit full — no Rails boot)
       → host SimpleCov or profile-only: plain `bundle exec rspec`
       → captures stdout → splits EventProf/RSpecDissect text → parses to JSON
       → locates FactoryProf test-prof.result*.json → copies to output_dir
-      → samples the child's peak memory (RSS) + CPU time, records exit code / signal → saves resource_usage.json
+      → `--require rspec_example_count.rb` in the child: writes how many examples RSpec sets out to run
+      → samples the child's peak memory (RSS) + CPU time, records exit code / signal / expected examples → saves resource_usage.json
     → compute_git_churn (git log --since)
     → DataLoader.load_all (reads all JSON files)
     → DiffCoverage.call (git diff + SimpleCov cross-reference)
@@ -43,6 +44,7 @@ rake test_report:full   (or: bundle exec test_report_kit full — no Rails boot)
     → MarkdownExporter.export (report.md for Claude Code)
     → Generator.generate (ERB → single index.html, embeds report.md)
     → SummaryExporter.export (summary.json for CI)
+    → incomplete_run_exit (RSpec exited 0 but the report says `:errored` → 1)
     → check_thresholds (fail_on_* gates → exit code)
 ```
 
@@ -54,7 +56,7 @@ rake test_report:full   (or: bundle exec test_report_kit full — no Rails boot)
 - **Railtie** auto-loads rake tasks when the gem is in a Rails Gemfile. No manual require needed.
 - **Two entry points, one implementation.** The rake tasks need `:environment` (Rails boot); `exe/test_report_kit` does not. Both call `TestReportKit.run!` / `TestReportKit.merge!`.
 - **Gates fail closed.** An enabled `fail_on_*` gate that cannot be evaluated (no coverage data, unreadable summary, diff not computable) fails the run. `DiffCoverage#unavailable_reason` is what tells "nothing to check" (nil) from "could not tell" (String).
-- **"0 failures" is not "all passing".** `MetricsCalculator#test_run` gives `:passed` / `:failed` / `:errored` / `:unknown` from RSpec's `errors_outside_of_examples_count` and the exit code and signal the runner stores in `resource_usage.json`. `finished: true` with `:errored` means the results are complete and the process failed afterwards (SimpleCov's `minimum_coverage`); never word that as "did not finish". Every writer (badge, `report.md`, `summary.json`) goes through it; never judge a run by `failure_count` alone.
+- **"0 failures" is not "all passing".** `MetricsCalculator#test_run` gives `:passed` / `:failed` / `:errored` / `:unknown` from RSpec's `errors_outside_of_examples_count` and the exit code and signal the runner stores in `resource_usage.json`. `finished: true` with `:errored` means the results are complete and the process failed afterwards (SimpleCov's `minimum_coverage`, an `after(:all)` hook); never word that as "did not finish". `:passed` needs every example to have a result: `short_runs` compares the results with `rspec_expected_examples` (per node after a merge) and leaves a run with a failure of its own to `--fail-fast`. Every writer (badge, `report.md`, `summary.json`) goes through it; never judge a run by `failure_count` alone.
 - **Unknown is not zero.** `branch_coverage_pct` and `peak_memory_mb` are nil / JSON `null` when not measured, and render as "—" or are left out.
 
 ## File Layout
@@ -68,7 +70,9 @@ lib/
     railtie.rb                    # Rails::Railtie for rake task loading
     cli.rb                        # Standalone command: option parsing, config file lookup
     runner.rb                     # Orchestrator: runs tests, captures output, generates report, gates
-    text.rb                       # Text.utf8 — the one place unknown text becomes valid UTF-8
+    rspec_example_count.rb        # Loaded by the RSpec child only: writes the number of examples it is about to run
+    text.rb                       # Text.utf8 (unknown text → valid UTF-8), Text.url_path (percent-encoding for links)
+    coverage_pct.rb               # CoveragePct.of — the one rounding rule: never 100.0 while a line is uncovered
     git_info.rb                   # Branch / SHA for header, links and summary (env → git → GitHub env)
     diff_coverage.rb              # Git diff parser + SimpleCov cross-reference
     data_loader.rb                # Reads all JSON/text inputs
@@ -219,6 +223,9 @@ Key methods available in templates (via `generator.rb`):
 14. **test-prof output differs by version.** FactoryProf `total_time` is `"MM:SS.mmm"` up to 1.6 and a number in 1.7, which also wraps the JSON in `{profiler, schema_version, data}` (`DataLoader.test_prof_payload` unwraps it). RSpecDissect prints two lists before 1.5 and one split list after (`DISSECT_SPLIT_RE` / `DISSECT_SECTION_RE` in `runner.rb`).
 15. **Shards can run under different checkout directories** (self-hosted vs hosted runners). `DataLoader#local_path` maps coverage keys and `tracked_files` from another root onto `project_root`; never compare absolute coverage paths without it.
 16. **The embedded `report.md` is escaped reversibly.** `Generator#embedded_markdown` puts a backslash after the `<` of `</script` and `<!--`; the download handler in `dashboard.html.erb` takes one away. Change both or neither.
+17. **The generated SimpleCov filter is one anchored Regexp**, `%r{\A/?(?:spec|config|db|vendor)/}`. SimpleCov matches a Regexp against the path inside the project ("/spec/a.rb" in 0.22, "spec/a.rb" in 1.x); a String filter matches anywhere in it and drops `app/services/vendor/x.rb`.
+18. **`rspec_example_count.rb` leaves RSpec's setup alone.** It does not ask for `RSpec.configuration.reporter` while options are still being read: the listener is registered from inside a `before(:suite)` hook. The count is written twice: before the other suite hooks (one of them may `exit`) and when the first group starts (one of them may narrow the run, as test-prof's `SAMPLE` does).
+19. **A suite description may contain parentheses** (`RSpec.describe "Orders (admin)"`). In the profiler text parsers the description group is `.+?`; the location is the parenthesised part right before the timings.
 
 ## Parallel Support
 

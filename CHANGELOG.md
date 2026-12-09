@@ -21,6 +21,13 @@ Upgrade notes — numbers that change without any change in your code:
 - **A run that did not finish is no longer "all passing".** A spec file that fails to
   load, or an RSpec process that is killed, now shows "run did not finish" with the
   reason. `summary.json` has `test_run_status`.
+- **A run that RSpec exits 0 from but that did not finish now exits 1**: an `exit` reached
+  inside an example, or in a `before` hook, with the remaining examples missing.
+- **Coverage is never shown as 100% while a line is uncovered** (99.96% rounds to 99.9),
+  so a threshold of 100 means what it says.
+- **Only the top-level `spec/`, `config/`, `db/` and `vendor/` directories are left out**
+  of coverage by the generated SimpleCov setup. `app/services/vendor/x.rb` used to be
+  dropped with them.
 
 ### Added
 - **`test_report_kit` executable** (`bundle exec test_report_kit full|coverage|profile|generate|merge`).
@@ -52,6 +59,32 @@ Upgrade notes — numbers that change without any change in your code:
   results.
   Of what RSpec printed, the errors come first and its "Run options" lines are left
   out: a suite that filters by tag has one per shard, enough to fill the few lines shown.
+- **A run cut short without a failure read "all passing".** `exit` in a `before(:all)` or
+  `before(:suite)` hook, or an interrupt, leaves a summary with 0 failures, and often exit
+  code 0. The RSpec child now writes down how many examples it sets out to run
+  (`rspec_expected_examples` in `resource_usage.json`, per node after a merge), and a run
+  with fewer results and no failure of its own is `errored`: "RSpec stopped after 2 of 40
+  examples". A run that `--fail-fast` stopped is still `failed`. The run commands exit 1
+  for a run their own report calls unfinished, also when RSpec exited 0.
+- **An error in an `after(:all)` / `after(:suite)` hook was worded "did not finish"**,
+  with "results below are incomplete", although every example had run. It now reads
+  "exited with an error".
+- **Merging by the inner `tmp/test_report` directories** reported a healthy run as
+  "1 node left no test results — node: test_report".
+- **Merged reports**: the "killed by SIGKILL (exit code N)" line could pair one node's
+  signal with another node's exit code; a node that ran nothing dragged the balance
+  average down and flagged every healthy node; a line that one result marked as not
+  executable and another as never run was counted as uncovered, where SimpleCov's own
+  merge leaves it out.
+- **Suites whose description contains parentheses** (`RSpec.describe "Orders (admin)"`)
+  were missing from the EventProf and RSpecDissect tables.
+- **`report.md`**: a failure message or a changed source line could close its code block
+  early; colour escapes in failure messages were shown raw (`--force-color`); "1 examples";
+  an empty "Branch: | SHA:" header outside a git checkout.
+- **Dashboard**: sorting the Factory Health or Slowest Examples table left the rows
+  unable to expand; GitHub links to a path containing `#`, `?` or `%` pointed elsewhere;
+  "1m 60s"; the churn column said "90d" whatever `churn_days` was; the standalone
+  command embedded diff-coverage files as text instead of objects in the page's data.
 - **Branch coverage was always 0% and boot-loaded files were missing** when the host's
   `rails_helper.rb` started SimpleCov. RSpec loads what `.rspec` requires before
   command-line `--require`s, so the host's `SimpleCov.start` ran first and the gem's

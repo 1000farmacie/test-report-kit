@@ -86,7 +86,7 @@ bundle exec test_report_kit --version
 - `full` / `coverage` / `profile` still run `bundle exec rspec` as a subprocess, so the application boots once (inside RSpec) instead of twice (rake, then RSpec). `TEST_REPORT_SPECS` and `TEST_ENV_NUMBER` work as before.
 - `generate` and `merge` only read and write files. They need the bundle installed, but no database, no Redis and no application config.
 - `merge` takes the same glob as the rake task (default `test-results-*`). Quote it, or let the shell expand it: several arguments are accepted, and one that names an existing directory is used as is, even if the name contains glob characters such as `[` or `{`. The default applies only when no argument is given — an empty one (`merge "$UNSET_VARIABLE"`) matches nothing and fails.
-- The exit status is the one the rake task would give: RSpec's status for the run commands (or `1` when a `fail_on_*` gate fails), `1` for a usage or config error, and `1` when `merge` matches no directory. Errors go to stderr.
+- The exit status is the one the rake task would give: RSpec's status for the run commands (`1` when RSpec exits 0 from a run the report calls unfinished, or when a `fail_on_*` gate fails), `1` for a usage or config error, and `1` when `merge` matches no directory. Errors go to stderr.
 
 ### Configuration file
 
@@ -175,7 +175,7 @@ The shards can switch from `bundle exec rake test_report:full` to `bundle exec t
 
 `fail_on_coverage` and `fail_on_diff_coverage` apply to every command that produces a report with coverage in it: `full`, `coverage`, `generate` and `merge` (not `profile`, which collects no coverage).
 
-- A failing or killed test run keeps its own exit code; the gates are only evaluated after a green run.
+- A failing or killed test run keeps its own exit code; the gates are only evaluated after a green run. A run that RSpec exits 0 from although it did not finish (see below) exits 1.
 - An enabled gate that cannot be evaluated **fails**: no coverage data, an unreadable `summary.json`, or a diff that could not be computed (base branch not fetched, git missing). The reason is printed, and shown in the report.
 - A diff with nothing to measure passes: on the base branch itself, or when the change touches no executable line of `app/` or `lib/`.
 
@@ -236,7 +236,7 @@ All written to `output_dir` (default `tmp/test_report/`):
 | `index.html` | Dashboard (self-contained, open in browser) |
 | `summary.json` | CI consumption (PR comments, threshold gates) |
 | `report.md` | Markdown report with action items (for AI/code review tools) |
-| `resource_usage.json` | Peak memory of the RSpec process (MB, `null` if it could not be sampled), CPU time (user/system seconds), and how RSpec ended (`rspec_exit_code`, `rspec_signal`) |
+| `resource_usage.json` | Peak memory of the RSpec process (MB, `null` if it could not be sampled), CPU time (user/system seconds), how RSpec ended (`rspec_exit_code`, `rspec_signal`) and how many examples it set out to run (`rspec_expected_examples`) |
 | `rspec_results.json` | Raw RSpec JSON output |
 | `factory_prof.json` | FactoryProf data |
 | `event_prof.json` | EventProf data |
@@ -251,8 +251,10 @@ All written to `output_dir` (default `tmp/test_report/`):
 |--------|---------|
 | `passed` | Every example ran and none failed |
 | `failed` | At least one example failed |
-| `errored` | RSpec did not finish: a spec file failed to load (RSpec runs no example and counts an "error outside of examples"), the process was killed (out of memory), it exited inside an example (`exit` reached from code under test), or a merged shard left no results. Also: RSpec finished and then exited non-zero although no example failed, as SimpleCov's `minimum_coverage` does — the report then says "exited with an error", not "did not finish" |
+| `errored` | RSpec did not finish: a spec file failed to load (RSpec runs no example and counts an "error outside of examples"), the process was killed (out of memory), it exited inside an example or a `before` hook (`exit` reached from code under test), it was interrupted, or a merged shard left no results. Also: every example ran and the process failed afterwards — an error in an `after(:all)` / `after(:suite)` hook, or a non-zero exit although no example failed, as SimpleCov's `minimum_coverage` does. The report then says "exited with an error", not "did not finish" |
 | `unknown` | There are no test results (for instance `generate` without a run) |
+
+"Every example ran" is checked, not assumed: the gem has the RSpec child note how many examples it sets out to run (a `--require` of one small file, after the `.rspec` ones) and compares that with the results. A run that ends early without a failure of its own is `errored` ("RSpec stopped after 2 of 40 examples"); one that `--fail-fast` stopped is `failed`. Results written by an older version carry no such number and are judged as before.
 
 For `errored` the report says why and quotes what RSpec printed. In a merged report a shard that ran nothing stays in the Parallel tab, marked with how it ended. `summary.json` also carries `errors_outside_of_examples` and `rspec_exit_code`.
 

@@ -51,6 +51,8 @@ module TestReportKit
       "load rspec"
     ].join("; ").freeze
 
+    EXAMPLE_COUNT_PROBE = File.expand_path("rspec_example_count.rb", __dir__).freeze
+
     def initialize(config, mode: :full)
       @config = config
       @mode = mode
@@ -92,7 +94,19 @@ module TestReportKit
       rspec_exit = run_rspec(profiling: profiling, coverage: coverage)
       compute_git_churn
       generate_report
-      check_thresholds(rspec_exit)
+      check_thresholds(incomplete_run_exit(rspec_exit))
+    end
+
+    # RSpec exits 0 when the process leaves from inside an example (`exit` reached
+    # from code under test): it writes its summary and the later examples never
+    # run. The report says so; the exit code has to say so too, or the CI step is
+    # green over a report that reads "run did not finish".
+    def incomplete_run_exit(rspec_exit)
+      return rspec_exit unless rspec_exit == 0 && @test_run.is_a?(Hash) && @test_run[:status] == :errored
+
+      warn "TestReportKit: RSpec exited with code 0 but the test run is not complete " \
+           "(#{@test_run[:detail]}) — failing the run"
+      1
     end
 
     # Applies the `fail_on_coverage` / `fail_on_diff_coverage` gates to the report
@@ -213,6 +227,7 @@ module TestReportKit
       # A run that dies before RSpec opens its output must not be reported with
       # the previous run's results.
       FileUtils.rm_f(File.join(@config.output_dir, "rspec_results.json"))
+      FileUtils.rm_f(example_count_file)
       env, cmd_parts = rspec_invocation(profiling: profiling, coverage: coverage)
 
       puts "TestReportKit: Running RSpec..."
@@ -251,6 +266,11 @@ module TestReportKit
       # Options before paths: with POSIXLY_CORRECT set, RSpec's option parser stops
       # at the first path and would take "--format" for a spec file.
       rspec_args = ["--format", "json", "--out", File.join(@config.output_dir, "rspec_results.json")]
+      # How many examples RSpec sets out to run: see rspec_example_count.rb. The
+      # command line's `--require`s come after the ones in `.rspec`, so this
+      # loads once the host's helpers have.
+      env["TEST_REPORT_KIT_EXAMPLE_COUNT_FILE"] = example_count_file
+      rspec_args += ["--require", EXAMPLE_COUNT_PROBE]
       rspec_args += ENV["TEST_REPORT_SPECS"].split if ENV["TEST_REPORT_SPECS"]
       # That JSON formatter is the only one RSpec gets from here, and it writes to a file.
       # RSpec adds its default `progress` formatter only when no formatter at all was
@@ -424,6 +444,7 @@ module TestReportKit
         config: @config,
         resource_usage_data: loader.resource_usage_data
       ).call
+      @test_run = metrics[:test_run]
 
       md_exporter = MarkdownExporter.new(
         metrics: metrics,
@@ -477,13 +498,32 @@ module TestReportKit
         cpu_user_seconds: (end_cpu.cutime - start_cpu.cutime + end_cpu.utime - start_cpu.utime).round(1),
         cpu_system_seconds: (end_cpu.cstime - start_cpu.cstime + end_cpu.stime - start_cpu.stime).round(1),
         rspec_exit_code: rspec_exit,
-        rspec_signal: status&.signaled? ? Signal.signame(status.termsig) : nil
+        rspec_signal: status&.signaled? ? Signal.signame(status.termsig) : nil,
+        rspec_expected_examples: expected_example_count
       }
 
       write_json(File.join(@config.output_dir, "resource_usage.json"), usage)
     rescue StandardError => e
       warn "TestReportKit: #{e.message}"
       nil
+    end
+
+    def example_count_file
+      File.expand_path(File.join(@config.output_dir, "rspec_expected_examples.txt"))
+    end
+
+    # The number the child left in #example_count_file, nil when it left none
+    # (it died while loading, or `SPEC_OPTS` took our options away): unknown.
+    def expected_example_count
+      path = example_count_file
+      return nil unless File.exist?(path)
+
+      text = File.read(path, encoding: "UTF-8").strip
+      text.match?(/\A\d+\z/) ? text.to_i : nil
+    rescue StandardError
+      nil
+    ensure
+      FileUtils.rm_f(path) if path
     end
 
     # ── Helpers ──
@@ -549,7 +589,9 @@ module TestReportKit
 
       suites = []
       # Handle both en-dash and hyphen: description (location) – time (count / examples) of run_time (pct%)
-      content.scan(/^([^\n()]+?) \(([^\n()]+?)\) [\u2013\-] ([\d:.]+) \((\d+) \/ (\d+)\) of ([\d:.]+) \(([\d.]+)%\)/) do
+      # The description is whatever precedes the last parenthesised group before the
+      # dash: `RSpec.describe "Orders (admin)"` has parentheses of its own.
+      content.scan(/^(.+?) \(([^\n()]+?)\) [\u2013\-] ([\d:.]+) \((\d+) \/ (\d+)\) of ([\d:.]+) \(([\d.]+)%\)/) do
         suites << {
           "description" => $1.strip, "location" => $2, "time" => $3,
           "event_count" => $4.to_i, "example_count" => $5.to_i,
@@ -573,7 +615,7 @@ module TestReportKit
     #   Desc (location) – SETUP of TOTAL / COUNT (before: B, before let: BL, lazy let: LL)
     # SETUP = B + LL, and BL is the part of B spent evaluating `let`s inside hooks.
     DISSECT_SPLIT_RE = %r{
-      ^([^\n()]+?)\s\(([^\n()]+?)\)\s[\u2013\-]\s([\d:.]+)\sof\s([\d:.]+)\s/\s(\d+)
+      ^(.+?)\s\(([^\n()]+?)\)\s[\u2013\-]\s([\d:.]+)\sof\s([\d:.]+)\s/\s(\d+)
       \s\(before:\s([\d:.]+),\sbefore\slet:\s([\d:.]+),\slazy\slet:\s([\d:.]+)\)
     }x
 
@@ -581,7 +623,7 @@ module TestReportKit
     # `before(:each)` time"), one figure per line:
     #   Desc (location) – TIME of TOTAL (COUNT)
     # with a `(pct%)` between TIME and "of" in still older versions.
-    DISSECT_SECTION_RE = /^([^\n()]+?) \(([^\n()]+?)\) [\u2013\-] ([\d:.]+)(?: \(([\d.]+)%\))? of ([\d:.]+) \((\d+)\)/
+    DISSECT_SECTION_RE = /^(.+?) \(([^\n()]+?)\) [\u2013\-] ([\d:.]+)(?: \(([\d.]+)%\))? of ([\d:.]+) \((\d+)\)/
 
     def parse_rspec_dissect_text(text_path)
       return unless text_path && File.exist?(text_path)
@@ -706,10 +748,11 @@ module TestReportKit
         SimpleCov.start 'rails' do
           #{branch_coverage}
 
-          skip_files.call '/spec/'
-          skip_files.call '/config/'
-          skip_files.call '/db/'
-          skip_files.call '/vendor/'
+          # Top-level directories only. A string filter matches anywhere in the
+          # path, which also dropped app/vendor/payout.rb or app/services/db/x.rb
+          # and left them at 0% in diff coverage. SimpleCov 0.x matches against
+          # "/spec/a.rb", 1.x against "spec/a.rb": hence the optional slash.
+          skip_files.call %r{\\A/?(?:spec|config|db|vendor)/}
 
           define_group.call 'Models', 'app/models'
           define_group.call 'Controllers', 'app/controllers'

@@ -258,6 +258,54 @@ RSpec.describe TestReportKit::MarkdownExporter do
       end
     end
 
+    # `generate` or `merge` on downloaded artifacts, outside a checkout and
+    # without a CI variable: two empty code spans in a row read as one.
+    context "when neither the branch nor the SHA is known" do
+      before { allow(exporter).to receive_messages(branch: "", sha: "") }
+
+      it "leaves them out of the header", :aggregate_failures do
+        md = exporter.build
+
+        expect(md).not_to include("Branch:")
+        expect(md).not_to include("SHA:")
+        expect(md.split("\n\n---\n\n").first).not_to include("`")
+        expect(md).to match(/^Generated: \S+$/)
+      end
+    end
+
+    context "when only the SHA is known" do
+      before { allow(exporter).to receive_messages(branch: "", sha: "deadbee") }
+
+      it "prints what there is", :aggregate_failures do
+        md = exporter.build
+
+        expect(md).to include("  \nSHA: `deadbee`\n")
+        expect(md).not_to include("Branch:")
+      end
+    end
+
+    context "with text that would close a code fence once the report is normalised" do
+      let(:metrics) do
+        super().merge(failed_tests: [{
+                        description: "payload", file: "./spec/a_spec.rb:1", duration: 0.1, status: "failed", slow: false,
+                        exception: { class: "RuntimeError", message: "mismatch\n``\u0000``\n# INJECTED HEADING", backtrace: [] }
+                      }])
+      end
+      let(:diff_coverage) do
+        content = [{ type: :uncovered, line: 7, content: "    DOC = \"usage:\r```\r# INJECTED FROM SOURCE\"" }]
+        super().tap { |result| result.files.first.uncovered_content = content }
+      end
+
+      it "keeps the injected lines inside their blocks", :aggregate_failures do
+        md = exporter.build
+
+        # The fence is longer than the four backticks left once the NUL is gone.
+        expect(md).to include("`````\nRuntimeError:\nmismatch\n````\n# INJECTED HEADING\n`````")
+        expect(md).to include("- 7:     DOC = \"usage: ``` # INJECTED FROM SOURCE\"\n```")
+        expect(md.lines.map(&:chomp)).not_to include("# INJECTED FROM SOURCE\"")
+      end
+    end
+
     context "with exactly one of something" do
       let(:metrics) do
         super().merge(

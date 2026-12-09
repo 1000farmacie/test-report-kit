@@ -297,6 +297,93 @@ RSpec.describe TestReportKit::ParallelMerger do
     end
   end
 
+  describe "naming the nodes" do
+    # `test_report_kit merge 'artifacts/*/tmp/test_report'`: the directories given
+    # are the shards' output directories themselves.
+    it "names a shard the same whether its directory or its tmp/test_report is given", :aggregate_failures do
+      inner_dirs = [node0_dir, node1_dir].map do |dir|
+        inner = File.join(dir, "tmp/test_report")
+        FileUtils.mkdir_p(inner)
+        FileUtils.mv(File.join(dir, "rspec_results.json"), inner)
+        "#{inner}/"
+      end
+      write_node_json(node0_dir, "tmp/test_report/resource_usage.json", "rspec_exit_code" => 0)
+
+      expect { described_class.new(artifact_dirs: inner_dirs, config: config).merge! }.to output.to_stdout
+
+      expect(merged_json("rspec_results.json")).not_to have_key("_nodes_without_results")
+      expect(merged_json("parallel_info.json")["nodes"].map { |node| node["node"] }).to eq(%w[node-0 node-1])
+      expect(merged_json("resource_usage.json")["rspec_failed_nodes"]).to eq([])
+    end
+  end
+
+  describe "nodes that ended differently" do
+    before do
+      write_node_json(node0_dir, "resource_usage.json", "rspec_exit_code" => 255, "rspec_signal" => nil)
+      write_node_json(node1_dir, "resource_usage.json", "rspec_exit_code" => 137, "rspec_signal" => "KILL")
+    end
+
+    it "reports the signal with the exit code of the node it killed" do
+      expect { merger.merge! }.to output.to_stdout
+
+      expect(merged_json("resource_usage.json")).to include(
+        "rspec_exit_code" => 137, "rspec_signal" => "KILL", "rspec_failed_nodes" => %w[node-0 node-1], "rspec_killed_nodes" => ["node-1"]
+      )
+    end
+  end
+
+  describe "nodes killed by different signals" do
+    before do
+      write_node_json(node0_dir, "resource_usage.json", "rspec_exit_code" => 143, "rspec_signal" => "TERM")
+      write_node_json(node1_dir, "resource_usage.json", "rspec_exit_code" => 137, "rspec_signal" => "KILL")
+    end
+
+    it "names under the reported signal only the nodes it killed" do
+      expect { merger.merge! }.to output.to_stdout
+
+      expect(merged_json("resource_usage.json")).to include(
+        "rspec_exit_code" => 143, "rspec_signal" => "TERM", "rspec_failed_nodes" => %w[node-0 node-1], "rspec_killed_nodes" => ["node-0"]
+      )
+    end
+  end
+
+  describe "how many examples each node set out to run" do
+    it "is kept per node, for the nodes that recorded it", :aggregate_failures do
+      write_node_json(node0_dir, "resource_usage.json", "rspec_exit_code" => 0, "rspec_expected_examples" => 12)
+      write_node_json(node1_dir, "resource_usage.json", "rspec_exit_code" => 0, "rspec_expected_examples" => nil)
+      expect { merger.merge! }.to output.to_stdout
+
+      expect(merged_json("resource_usage.json")).to include("rspec_expected_examples_by_node" => { "node-0" => 12 })
+    end
+
+    it "is left out when no node recorded it (artifacts of an older version)" do
+      write_node_json(node0_dir, "resource_usage.json", "rspec_exit_code" => 0)
+      expect { merger.merge! }.to output.to_stdout
+
+      expect(merged_json("resource_usage.json")).not_to have_key("rspec_expected_examples_by_node")
+    end
+  end
+
+  describe "the balance of a merge with a node that ran nothing" do
+    let(:node2_dir) { File.join(tmpdir, "test-results-2") }
+    let(:merger) { described_class.new(artifact_dirs: [node0_dir, node1_dir, node2_dir], config: config) }
+
+    before do
+      FileUtils.mkdir_p(node2_dir)
+      [node0_dir, node1_dir].each do |dir|
+        write_node_json(dir, "rspec_results.json",
+                        "examples" => [{ "full_description" => "t", "run_time" => 30.0, "status" => "passed" }],
+                        "summary" => { "duration" => 30.0, "example_count" => 1, "failure_count" => 0 })
+      end
+    end
+
+    it "compares the nodes that ran with each other" do
+      expect { merger.merge! }.to output.to_stdout
+
+      expect(merged_json("parallel_info.json")).to include("node_count" => 3, "balance" => [])
+    end
+  end
+
   describe "errors outside of examples" do
     before do
       write_node_json(node1_dir, "rspec_results.json",

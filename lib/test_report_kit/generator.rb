@@ -45,6 +45,15 @@ module TestReportKit
 
     private
 
+    # The look-back window the churn counts were taken over: what the run that
+    # counted them recorded, which a later `generate` with another setting does
+    # not change.
+    def churn_window_days
+      churn = @data_loader.respond_to?(:git_churn_data) ? @data_loader.git_churn_data : nil
+      recorded = churn.is_a?(Hash) ? churn["days"] : nil
+      recorded.is_a?(Integer) && recorded.positive? ? recorded : @config.churn_days
+    end
+
     # Templates are read as UTF-8 explicitly. ERB compiles its source in the
     # encoding of the template string, and File.read without an encoding returns
     # the locale's -- US-ASCII when LANG is unset, as in many CI containers and
@@ -278,7 +287,9 @@ module TestReportKit
     def blob_url(path, line: nil)
       return nil unless github_links?
 
-      url = "#{github_base}/blob/#{sha}/#{utf8(path).sub(%r{\A\./}, '')}"
+      # Encoded per segment: a "#" or "?" in a file name would otherwise start
+      # the fragment or the query, and the link would open another path.
+      url = "#{github_base}/blob/#{Text.url_path(sha)}/#{Text.url_path(utf8(path).sub(%r{\A\./}, ''))}"
       line ? "#{url}#L#{line}" : url
     end
 
@@ -385,12 +396,15 @@ module TestReportKit
       s = seconds.to_f
       return "—" unless s.finite?
 
-      if s >= 60
-        "#{(s / 60).floor}m #{(s % 60).round(0)}s"
-      elsif s >= 1
+      # Each branch is chosen on the rounded value it would print, so 119.6s is
+      # "2m 0s" and not "1m 60s", and 0.9996s is "1.0s" and not "1000ms".
+      if s.round(1) >= 60
+        whole = s.round
+        "#{whole / 60}m #{whole % 60}s"
+      elsif (s * 1000).round >= 1000
         "#{s.round(1)}s"
       else
-        "#{(s * 1000).round(0)}ms"
+        "#{(s * 1000).round}ms"
       end
     end
 
@@ -493,7 +507,9 @@ module TestReportKit
 
     def json_data
       script_safe_json({
-        diff_coverage: @diff_coverage&.to_h,
+        # Struct#to_h is shallow, and plain `json` writes a struct left inside as
+        # its #inspect string (ActiveSupport, under the rake tasks, does not).
+        diff_coverage: @diff_coverage && @diff_coverage.to_h.merge(files: Array(@diff_coverage.files).map(&:to_h)),
         file_coverage: file_coverage,
         factory_health: factory_health,
         insights: insights
